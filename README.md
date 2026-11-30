@@ -1,5 +1,7 @@
 # stl-inspect-cpp
 
+[![ci](https://github.com/andrew-myers-collab/stl-inspect-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/stl-inspect-cpp/actions/workflows/ci.yml)
+
 A 3D printer slicer can fail, or print a bad part, when the STL mesh has holes, duplicate or zero-area
 triangles, edges shared by more than two faces, or faces wound the wrong way. `stl-inspect` is a small
 C++17 command-line tool that reads binary and ASCII STL files, reports the basic geometry (triangle count,
@@ -31,9 +33,8 @@ Exit codes: `0` no defects, `1` defects found, `2` usage error or unreadable fil
 
 ## Sample output
 
-Expected output for `stl-inspect samples/flipped_face.stl`. The numbers come from the test
-expectations, which a Python copy of the same algorithm confirmed. This text was not captured from
-a compiled binary (see Limits).
+Output of `stl-inspect samples/flipped_face.stl`. The GitHub Actions build (Linux GCC) prints the
+same numbers for the generated flipped-face mesh in its demo step.
 
 ```text
 File: samples/flipped_face.stl (ascii)
@@ -96,9 +97,8 @@ one duplicate, one fin that makes a non-manifold edge and 2 open edges).
 
 ## Limits
 
-- Nothing in this repository was compiled or run on the author's machine, which has no C++ compiler.
-  GitHub Actions (`.github/workflows/ci.yml`, Linux GCC and Windows MSVC) is the first build. Check the
-  CI result before you rely on the tool.
+- The code is compiled and tested only in GitHub Actions (`.github/workflows/ci.yml`, Linux GCC and
+  Windows MSVC). Other compilers and platforms are not tested.
 - No self-intersection check, no hole repair, no shell count, no unit detection.
 - The weld grid can split two points that are closer than the tolerance but fall on either side of a
   grid line. Coordinates divided by the tolerance must fit in a 64-bit integer.
