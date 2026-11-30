@@ -1,0 +1,12 @@
+build/
+out/
+cmake-build-*/
+demo-out/
+CMakeUserPresets.json
+.vs/
+.vscode/
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk

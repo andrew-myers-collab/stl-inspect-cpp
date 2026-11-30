@@ -1,0 +1,467 @@
+#include "stl.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <iomanip>
+#include <iterator>
+#include <map>
+#include <sstream>
+#include <utility>
+
+namespace stli {
+
+static_assert(sizeof(float) == 4, "STL needs 32-bit floats");
+
+// ---------- vector math ----------
+
+static Vec3 sub(const Vec3& a, const Vec3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+
+static Vec3 cross(const Vec3& a, const Vec3& b) {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
+static double dot(const Vec3& a, const Vec3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+Vec3 winding_normal(const Triangle& t) {
+    Vec3 c = cross(sub(t.v[1], t.v[0]), sub(t.v[2], t.v[0]));
+    double len = std::sqrt(dot(c, c));
+    if (len == 0.0) return {0.0, 0.0, 0.0};
+    return {c[0] / len, c[1] / len, c[2] / len};
+}
+
+Triangle make_triangle(const Vec3& a, const Vec3& b, const Vec3& c) {
+    Triangle t;
+    t.v[0] = a;
+    t.v[1] = b;
+    t.v[2] = c;
+    t.normal = winding_normal(t);
+    return t;
+}
+
+// ---------- binary helpers (little endian, independent of host order) ----------
+
+static std::uint32_t rd_u32(const unsigned char* p) {
+    return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16) |
+           (std::uint32_t(p[3]) << 24);
+}
+
+static double rd_f32(const unsigned char* p) {
+    std::uint32_t u = rd_u32(p);
+    float f;
+    std::memcpy(&f, &u, 4);
+    return static_cast<double>(f);
+}
+
+static void wr_u32(std::string& out, std::uint32_t u) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((u >> (8 * i)) & 0xFFu));
+}
+
+static void wr_f32(std::string& out, double d) {
+    float f = static_cast<float>(d);
+    std::uint32_t u;
+    std::memcpy(&u, &f, 4);
+    wr_u32(out, u);
+}
+
+static bool finite3(const Vec3& p) {
+    return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+}
+
+// ---------- parsing ----------
+
+static bool parse_binary(const unsigned char* p, std::uint32_t n, Mesh& mesh, std::string& err) {
+    mesh.tris.clear();
+    mesh.tris.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const unsigned char* rec = p + 84 + 50ull * i;
+        Triangle t;
+        for (int k = 0; k < 3; ++k) t.normal[k] = rd_f32(rec + 4 * k);
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) t.v[j][k] = rd_f32(rec + 12 + 12 * j + 4 * k);
+        if (!finite3(t.v[0]) || !finite3(t.v[1]) || !finite3(t.v[2])) {
+            err = "triangle " + std::to_string(i) + " has a non-finite vertex";
+            return false;
+        }
+        if (!finite3(t.normal)) t.normal = {0.0, 0.0, 0.0};
+        mesh.tris.push_back(t);
+    }
+    mesh.format = "binary";
+    return true;
+}
+
+static std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+static bool read3(std::istream& in, Vec3& p) { return static_cast<bool>(in >> p[0] >> p[1] >> p[2]); }
+
+static bool parse_ascii(const std::string& data, Mesh& mesh, std::string& err) {
+    mesh.tris.clear();
+    std::istringstream in(data);
+    std::string tok;
+    Triangle t;
+    int nv = 0;
+    bool in_facet = false;
+    while (in >> tok) {
+        std::string k = lower(tok);
+        std::string where = "facet " + std::to_string(mesh.tris.size());
+        if (k == "facet") {
+            if (in_facet) { err = where + ": 'facet' before 'endfacet'"; return false; }
+            t = Triangle{};
+            nv = 0;
+            in_facet = true;
+        } else if (k == "normal") {
+            if (!in_facet || !read3(in, t.normal)) { err = where + ": bad 'normal' line"; return false; }
+            if (!finite3(t.normal)) t.normal = {0.0, 0.0, 0.0};
+        } else if (k == "vertex") {
+            if (!in_facet || nv >= 3) { err = where + ": unexpected 'vertex'"; return false; }
+            if (!read3(in, t.v[nv]) || !finite3(t.v[nv])) { err = where + ": bad 'vertex' line"; return false; }
+            ++nv;
+        } else if (k == "endfacet") {
+            if (!in_facet || nv != 3) { err = where + ": facet does not have 3 vertices"; return false; }
+            mesh.tris.push_back(t);
+            in_facet = false;
+        }
+        // "solid", "outer", "loop", "endloop", "endsolid" and solid names need no action.
+    }
+    if (in_facet) { err = "file ends inside a facet"; return false; }
+    mesh.format = "ascii";
+    return true;
+}
+
+bool parse_stl(const std::string& data, Mesh& mesh, std::string& err) {
+    const auto* p = reinterpret_cast<const unsigned char*>(data.data());
+    // A binary file has an exact size. Check this first: binary headers can also start with "solid".
+    if (data.size() >= 84) {
+        std::uint32_t n = rd_u32(p + 80);
+        if (84ull + 50ull * n == static_cast<unsigned long long>(data.size()))
+            return parse_binary(p, n, mesh, err);
+    }
+    std::size_t i = data.find_first_not_of(" \t\r\n");
+    if (i != std::string::npos && lower(data.substr(i, 5)) == "solid") return parse_ascii(data, mesh, err);
+    err = "not an STL file (binary size check failed and no 'solid' keyword)";
+    return false;
+}
+
+bool read_stl(const std::string& path, Mesh& mesh, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open file"; return false; }
+    std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return parse_stl(data, mesh, err);
+}
+
+// ---------- writing ----------
+
+std::string to_binary_stl(const Mesh& mesh) {
+    std::string out(80, ' ');
+    const char* tag = "binary STL written by stl-inspect (synthetic)";
+    std::memcpy(&out[0], tag, std::strlen(tag));
+    wr_u32(out, static_cast<std::uint32_t>(mesh.tris.size()));
+    for (const Triangle& t : mesh.tris) {
+        for (int k = 0; k < 3; ++k) wr_f32(out, t.normal[k]);
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) wr_f32(out, t.v[j][k]);
+        out.push_back('\0');  // 2-byte attribute count = 0
+        out.push_back('\0');
+    }
+    return out;
+}
+
+static std::string num(double x) {
+    if (x == 0.0) x = 0.0;  // print -0 as 0
+    std::ostringstream s;
+    s << std::setprecision(9) << x;
+    return s.str();
+}
+
+std::string to_ascii_stl(const Mesh& mesh, const std::string& name) {
+    std::ostringstream o;
+    o << "solid " << name << "\n";
+    for (const Triangle& t : mesh.tris) {
+        o << "  facet normal " << num(t.normal[0]) << ' ' << num(t.normal[1]) << ' ' << num(t.normal[2]) << "\n";
+        o << "    outer loop\n";
+        for (const Vec3& p : t.v) o << "      vertex " << num(p[0]) << ' ' << num(p[1]) << ' ' << num(p[2]) << "\n";
+        o << "    endloop\n  endfacet\n";
+    }
+    o << "endsolid " << name << "\n";
+    return o.str();
+}
+
+bool write_stl(const std::string& path, const Mesh& mesh, bool ascii, std::string& err) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) { err = "cannot create file"; return false; }
+    std::string data = ascii ? to_ascii_stl(mesh, "stl_inspect_synthetic") : to_binary_stl(mesh);
+    f.write(data.data(), static_cast<std::streamsize>(data.size()));
+    if (!f) { err = "write failed"; return false; }
+    return true;
+}
+
+// ---------- analysis ----------
+
+std::vector<std::string> Report::defects() const {
+    std::vector<std::string> d;
+    if (triangles == 0) d.push_back("empty mesh");
+    if (degenerate) d.push_back("degenerate triangles");
+    if (duplicate) d.push_back("duplicate triangles");
+    if (open_edges) d.push_back("open edges");
+    if (nonmanifold_edges) d.push_back("non-manifold edges");
+    if (orientation_conflicts) d.push_back("orientation conflicts");
+    if (inverted_faces) d.push_back("inverted faces");
+    if (inside_out) d.push_back("mesh inside out");
+    if (normal_mismatch) d.push_back("stored normals disagree with winding");
+    return d;
+}
+
+namespace {
+struct EdgeUse {
+    std::size_t face;
+    bool forward;  // true when the face walks the edge from the lower to the higher vertex id
+};
+}  // namespace
+
+Report analyze(const Mesh& mesh, double weld_tol) {
+    Report r;
+    r.triangles = mesh.tris.size();
+    if (mesh.tris.empty()) return r;
+    if (!(weld_tol > 0.0)) weld_tol = 1e-6;
+
+    r.bbox_min = r.bbox_max = mesh.tris[0].v[0];
+
+    // Weld vertices on a grid of size weld_tol.
+    std::map<std::array<long long, 3>, std::size_t> ids;
+    auto id_of = [&](const Vec3& p) {
+        std::array<long long, 3> key{std::llround(p[0] / weld_tol), std::llround(p[1] / weld_tol),
+                                     std::llround(p[2] / weld_tol)};
+        return ids.emplace(key, ids.size()).first->second;
+    };
+
+    std::map<std::array<std::size_t, 3>, bool> seen;  // sorted vertex ids of kept faces
+    std::vector<std::array<std::size_t, 3>> faces;     // oriented vertex ids of kept faces
+
+    for (const Triangle& t : mesh.tris) {
+        for (const Vec3& p : t.v)
+            for (int k = 0; k < 3; ++k) {
+                r.bbox_min[k] = std::min(r.bbox_min[k], p[k]);
+                r.bbox_max[k] = std::max(r.bbox_max[k], p[k]);
+            }
+
+        Vec3 e1 = sub(t.v[1], t.v[0]);
+        Vec3 e2 = sub(t.v[2], t.v[0]);
+        Vec3 e3 = sub(t.v[2], t.v[1]);
+        Vec3 c = cross(e1, e2);
+        double len = std::sqrt(dot(c, c));
+        r.surface_area += 0.5 * len;
+        r.signed_volume += dot(t.v[0], cross(t.v[1], t.v[2])) / 6.0;
+
+        std::array<std::size_t, 3> f{id_of(t.v[0]), id_of(t.v[1]), id_of(t.v[2])};
+        double max_edge_sq = std::max(dot(e1, e1), std::max(dot(e2, e2), dot(e3, e3)));
+        bool merged = f[0] == f[1] || f[1] == f[2] || f[0] == f[2];
+        if (merged || len <= 1e-12 * max_edge_sq) {
+            ++r.degenerate;  // degenerate faces are left out of the topology checks
+            continue;
+        }
+        if (dot(t.normal, t.normal) > 0.0 && dot(t.normal, c) < 0.0) ++r.normal_mismatch;
+
+        std::array<std::size_t, 3> key = f;
+        std::sort(key.begin(), key.end());
+        if (!seen.emplace(key, true).second) {
+            ++r.duplicate;  // only the first copy goes into the topology checks
+            continue;
+        }
+        faces.push_back(f);
+    }
+    r.unique_vertices = ids.size();
+
+    // Count how many kept faces use each undirected edge.
+    std::map<std::pair<std::size_t, std::size_t>, std::vector<EdgeUse>> edges;
+    for (std::size_t fi = 0; fi < faces.size(); ++fi) {
+        for (int j = 0; j < 3; ++j) {
+            std::size_t a = faces[fi][j];
+            std::size_t b = faces[fi][(j + 1) % 3];
+            edges[{std::min(a, b), std::max(a, b)}].push_back({fi, a < b});
+        }
+    }
+    r.edges = edges.size();
+
+    // Neighbors across 2-face edges. "same" means both faces walk the edge the same way.
+    std::vector<std::vector<std::pair<std::size_t, bool>>> adj(faces.size());
+    for (const auto& kv : edges) {
+        const std::vector<EdgeUse>& u = kv.second;
+        if (u.size() == 1) {
+            ++r.open_edges;
+        } else if (u.size() > 2) {
+            ++r.nonmanifold_edges;
+        } else {
+            bool same = u[0].forward == u[1].forward;
+            if (same) ++r.orientation_conflicts;
+            adj[u[0].face].push_back({u[1].face, same});
+            adj[u[1].face].push_back({u[0].face, same});
+        }
+    }
+
+    // Walk each connected patch and give each face a flip flag relative to the first face.
+    // The smaller group in each patch counts as inverted.
+    std::vector<int> flip(faces.size(), -1);
+    for (std::size_t s = 0; s < faces.size(); ++s) {
+        if (flip[s] != -1) continue;
+        std::size_t count[2] = {1, 0};
+        flip[s] = 0;
+        std::deque<std::size_t> queue{s};
+        while (!queue.empty()) {
+            std::size_t f = queue.front();
+            queue.pop_front();
+            for (const auto& nb : adj[f]) {
+                if (flip[nb.first] != -1) continue;
+                flip[nb.first] = flip[f] ^ (nb.second ? 1 : 0);
+                ++count[flip[nb.first]];
+                queue.push_back(nb.first);
+            }
+        }
+        r.inverted_faces += std::min(count[0], count[1]);
+    }
+
+    r.watertight = !faces.empty() && r.open_edges == 0 && r.nonmanifold_edges == 0;
+    // A closed, consistent mesh with negative volume has every normal pointing inward.
+    if (r.watertight && r.orientation_conflicts == 0 && r.signed_volume < 0.0) {
+        r.inside_out = true;
+        r.inverted_faces = faces.size();
+    }
+    return r;
+}
+
+// ---------- output ----------
+
+std::string json_escape(const std::string& s) {
+    std::ostringstream o;
+    for (char ch : s) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (ch == '"') o << "\\\"";
+        else if (ch == '\\') o << "\\\\";
+        else if (ch == '\n') o << "\\n";
+        else if (ch == '\r') o << "\\r";
+        else if (ch == '\t') o << "\\t";
+        else if (c < 0x20) o << "\\u" << std::hex << std::setw(4) << std::setfill('0') << int(c) << std::dec;
+        else o << ch;
+    }
+    return o.str();
+}
+
+static std::string jnum(double x) { return std::isfinite(x) ? num(x) : "null"; }
+
+static std::string vec(const Vec3& v, const char* sep) {
+    return num(v[0]) + sep + num(v[1]) + sep + num(v[2]);
+}
+
+static std::string join(const std::vector<std::string>& v, const std::string& sep) {
+    std::string out;
+    for (std::size_t i = 0; i < v.size(); ++i) out += (i ? sep : "") + v[i];
+    return out;
+}
+
+std::string format_text(const Report& r, const std::string& name, const std::string& format) {
+    std::ostringstream o;
+    Vec3 size = sub(r.bbox_max, r.bbox_min);
+    auto yn = [](bool b) { return b ? "yes" : "no"; };
+    o << "File: " << name << " (" << format << ")\n"
+      << "  Triangles:             " << r.triangles << "\n"
+      << "  Unique vertices:       " << r.unique_vertices << "\n"
+      << "  Edges:                 " << r.edges << "\n"
+      << "  Bounding box min:      " << vec(r.bbox_min, " ") << "\n"
+      << "  Bounding box max:      " << vec(r.bbox_max, " ") << "\n"
+      << "  Size:                  " << vec(size, " x ") << "\n"
+      << "  Surface area:          " << num(r.surface_area) << "\n"
+      << "  Signed volume:         " << num(r.signed_volume) << "\n"
+      << "  Degenerate triangles:  " << r.degenerate << "\n"
+      << "  Duplicate triangles:   " << r.duplicate << "\n"
+      << "  Open edges:            " << r.open_edges << "\n"
+      << "  Non-manifold edges:    " << r.nonmanifold_edges << "\n"
+      << "  Watertight:            " << yn(r.watertight) << "\n"
+      << "  Orientation conflicts: " << r.orientation_conflicts << "\n"
+      << "  Inverted faces:        " << r.inverted_faces << (r.inside_out ? " (mesh is inside out)" : "") << "\n"
+      << "  Normal mismatches:     " << r.normal_mismatch << "\n";
+    std::vector<std::string> d = r.defects();
+    o << "  Result:                " << (d.empty() ? std::string("PASS") : "FAIL (" + join(d, ", ") + ")") << "\n";
+    return o.str();
+}
+
+std::string format_json(const Report& r, const std::string& name, const std::string& format) {
+    std::ostringstream o;
+    std::vector<std::string> d = r.defects();
+    for (std::string& s : d) s = "\"" + json_escape(s) + "\"";
+    auto jv = [](const Vec3& v) { return "[" + jnum(v[0]) + ", " + jnum(v[1]) + ", " + jnum(v[2]) + "]"; };
+    auto tf = [](bool b) { return b ? "true" : "false"; };
+    o << "{\"file\": \"" << json_escape(name) << "\", "
+      << "\"format\": \"" << json_escape(format) << "\", "
+      << "\"triangles\": " << r.triangles << ", "
+      << "\"unique_vertices\": " << r.unique_vertices << ", "
+      << "\"edges\": " << r.edges << ", "
+      << "\"bbox_min\": " << jv(r.bbox_min) << ", "
+      << "\"bbox_max\": " << jv(r.bbox_max) << ", "
+      << "\"surface_area\": " << jnum(r.surface_area) << ", "
+      << "\"signed_volume\": " << jnum(r.signed_volume) << ", "
+      << "\"degenerate_triangles\": " << r.degenerate << ", "
+      << "\"duplicate_triangles\": " << r.duplicate << ", "
+      << "\"open_edges\": " << r.open_edges << ", "
+      << "\"nonmanifold_edges\": " << r.nonmanifold_edges << ", "
+      << "\"watertight\": " << tf(r.watertight) << ", "
+      << "\"orientation_conflicts\": " << r.orientation_conflicts << ", "
+      << "\"inverted_faces\": " << r.inverted_faces << ", "
+      << "\"inside_out\": " << tf(r.inside_out) << ", "
+      << "\"normal_mismatches\": " << r.normal_mismatch << ", "
+      << "\"pass\": " << tf(d.empty()) << ", "
+      << "\"defects\": [" << join(d, ", ") << "]}";
+    return o.str();
+}
+
+// ---------- synthetic meshes ----------
+
+Mesh make_cube(double s) {
+    // Each face lists 4 corners counter-clockwise as seen from outside.
+    static const int quads[6][4][3] = {
+        {{0, 0, 0}, {0, 1, 0}, {1, 1, 0}, {1, 0, 0}},  // bottom (-z)
+        {{0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}},  // top (+z)
+        {{0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {0, 0, 1}},  // front (-y)
+        {{0, 1, 0}, {0, 1, 1}, {1, 1, 1}, {1, 1, 0}},  // back (+y)
+        {{0, 0, 0}, {0, 0, 1}, {0, 1, 1}, {0, 1, 0}},  // left (-x)
+        {{1, 0, 0}, {1, 1, 0}, {1, 1, 1}, {1, 0, 1}},  // right (+x)
+    };
+    Mesh m;
+    for (const auto& q : quads) {
+        Vec3 p[4];
+        for (int i = 0; i < 4; ++i) p[i] = {s * q[i][0], s * q[i][1], s * q[i][2]};
+        m.tris.push_back(make_triangle(p[0], p[1], p[2]));
+        m.tris.push_back(make_triangle(p[0], p[2], p[3]));
+    }
+    return m;
+}
+
+Mesh make_cube_with_hole(double s) {
+    Mesh m = make_cube(s);
+    m.tris.erase(m.tris.begin() + 2, m.tris.begin() + 4);  // remove the top face
+    return m;
+}
+
+Mesh make_flipped_face(double s) {
+    Mesh m = make_cube(s);
+    for (int i = 2; i < 4; ++i) {  // reverse the winding of the top face
+        const Triangle& t = m.tris[i];
+        m.tris[i] = make_triangle(t.v[0], t.v[2], t.v[1]);
+    }
+    return m;
+}
+
+bool make_named(const std::string& kind, double size, Mesh& mesh) {
+    if (kind == "cube") mesh = make_cube(size);
+    else if (kind == "cube-hole") mesh = make_cube_with_hole(size);
+    else if (kind == "flipped-face") mesh = make_flipped_face(size);
+    else return false;
+    return true;
+}
+
+}  // namespace stli
