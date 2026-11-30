@@ -17,15 +17,7 @@ namespace stli {
 
 static_assert(sizeof(float) == 4, "STL needs 32-bit floats");
 
-// ---------- vector math ----------
-
-static Vec3 sub(const Vec3& a, const Vec3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
-
-static Vec3 cross(const Vec3& a, const Vec3& b) {
-    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
-}
-
-static double dot(const Vec3& a, const Vec3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+// ---------- vector math (sub, cross and dot are in stl.h) ----------
 
 Vec3 winding_normal(const Triangle& t) {
     Vec3 c = cross(sub(t.v[1], t.v[0]), sub(t.v[2], t.v[0]));
@@ -289,6 +281,18 @@ Report analyze(const Mesh& mesh, double weld_tol) {
     }
     r.edges = edges.size();
 
+    // Shells: join the faces on each edge with union-find, then count the roots.
+    std::vector<std::size_t> parent(faces.size());
+    for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = i;
+    auto root = [&parent](std::size_t x) {
+        while (parent[x] != x) x = parent[x] = parent[parent[x]];
+        return x;
+    };
+    for (const auto& kv : edges)
+        for (std::size_t k = 1; k < kv.second.size(); ++k) parent[root(kv.second[k].face)] = root(kv.second[0].face);
+    for (std::size_t i = 0; i < parent.size(); ++i)
+        if (root(i) == i) ++r.shells;
+
     // Neighbors across 2-face edges. "same" means both faces walk the edge the same way.
     std::vector<std::vector<std::pair<std::size_t, bool>>> adj(faces.size());
     for (const auto& kv : edges) {
@@ -364,7 +368,24 @@ static std::string join(const std::vector<std::string>& v, const std::string& se
     return out;
 }
 
+bool extra_defect(const Printability* print) { return print && print->has_build && !print->fits; }
+
+static std::vector<std::string> all_defects(const Report& r, const Printability* print) {
+    std::vector<std::string> d = r.defects();
+    if (extra_defect(print)) d.push_back("exceeds build volume");
+    return d;
+}
+
 std::string format_text(const Report& r, const std::string& name, const std::string& format) {
+    return format_text(r, name, format, nullptr, nullptr);
+}
+
+std::string format_json(const Report& r, const std::string& name, const std::string& format) {
+    return format_json(r, name, format, nullptr, nullptr);
+}
+
+std::string format_text(const Report& r, const std::string& name, const std::string& format, const Props* props,
+                        const Printability* print) {
     std::ostringstream o;
     Vec3 size = sub(r.bbox_max, r.bbox_min);
     auto yn = [](bool b) { return b ? "yes" : "no"; };
@@ -385,14 +406,28 @@ std::string format_text(const Report& r, const std::string& name, const std::str
       << "  Orientation conflicts: " << r.orientation_conflicts << "\n"
       << "  Inverted faces:        " << r.inverted_faces << (r.inside_out ? " (mesh is inside out)" : "") << "\n"
       << "  Normal mismatches:     " << r.normal_mismatch << "\n";
-    std::vector<std::string> d = r.defects();
+    if (props) {
+        o << "  Shells:                " << props->shells << "\n"
+          << "  Center of mass:        " << vec(props->center_of_mass, " ") << " (" << props->com_basis << ")\n"
+          << "  Principal dims:        " << vec(props->principal_dims, " x ") << "\n";
+    }
+    if (print && print->has_overhang) {
+        o << "  Overhang area:         " << num(print->overhang_area) << " (" << print->overhang_faces
+          << " faces past " << num(print->overhang_deg) << " deg)\n";
+    }
+    if (print && print->has_build) {
+        o << "  Build volume:          " << vec(print->build, " x ") << ": "
+          << (print->fits ? "fits" : print->fits_rotated ? "fits only when rotated" : "does not fit") << "\n";
+    }
+    std::vector<std::string> d = all_defects(r, print);
     o << "  Result:                " << (d.empty() ? std::string("PASS") : "FAIL (" + join(d, ", ") + ")") << "\n";
     return o.str();
 }
 
-std::string format_json(const Report& r, const std::string& name, const std::string& format) {
+std::string format_json(const Report& r, const std::string& name, const std::string& format, const Props* props,
+                        const Printability* print) {
     std::ostringstream o;
-    std::vector<std::string> d = r.defects();
+    std::vector<std::string> d = all_defects(r, print);
     for (std::string& s : d) s = "\"" + json_escape(s) + "\"";
     auto jv = [](const Vec3& v) { return "[" + jnum(v[0]) + ", " + jnum(v[1]) + ", " + jnum(v[2]) + "]"; };
     auto tf = [](bool b) { return b ? "true" : "false"; };
@@ -413,8 +448,24 @@ std::string format_json(const Report& r, const std::string& name, const std::str
       << "\"orientation_conflicts\": " << r.orientation_conflicts << ", "
       << "\"inverted_faces\": " << r.inverted_faces << ", "
       << "\"inside_out\": " << tf(r.inside_out) << ", "
-      << "\"normal_mismatches\": " << r.normal_mismatch << ", "
-      << "\"pass\": " << tf(d.empty()) << ", "
+      << "\"normal_mismatches\": " << r.normal_mismatch << ", ";
+    if (props) {
+        o << "\"shells\": " << props->shells << ", "
+          << "\"center_of_mass\": " << jv(props->center_of_mass) << ", "
+          << "\"center_of_mass_basis\": \"" << json_escape(props->com_basis) << "\", "
+          << "\"principal_dims\": " << jv(props->principal_dims) << ", ";
+    }
+    if (print && print->has_overhang) {
+        o << "\"overhang_deg\": " << jnum(print->overhang_deg) << ", "
+          << "\"overhang_area\": " << jnum(print->overhang_area) << ", "
+          << "\"overhang_faces\": " << print->overhang_faces << ", ";
+    }
+    if (print && print->has_build) {
+        o << "\"build_volume\": " << jv(print->build) << ", "
+          << "\"fits_build_volume\": " << tf(print->fits) << ", "
+          << "\"fits_build_volume_rotated\": " << tf(print->fits_rotated) << ", ";
+    }
+    o << "\"pass\": " << tf(d.empty()) << ", "
       << "\"defects\": [" << join(d, ", ") << "]}";
     return o.str();
 }
@@ -456,10 +507,23 @@ Mesh make_flipped_face(double s) {
     return m;
 }
 
+Mesh make_two_cubes(double s) {
+    Mesh m = make_cube(s);
+    Mesh top = make_cube(s);
+    for (Triangle& t : top.tris)
+        for (Vec3& p : t.v) {
+            p[0] += 2.0 * s;  // two sizes along x and up, so the second cube floats
+            p[2] += 2.0 * s;
+        }
+    m.tris.insert(m.tris.end(), top.tris.begin(), top.tris.end());
+    return m;
+}
+
 bool make_named(const std::string& kind, double size, Mesh& mesh) {
     if (kind == "cube") mesh = make_cube(size);
     else if (kind == "cube-hole") mesh = make_cube_with_hole(size);
     else if (kind == "flipped-face") mesh = make_flipped_face(size);
+    else if (kind == "two-cubes") mesh = make_two_cubes(size);
     else return false;
     return true;
 }

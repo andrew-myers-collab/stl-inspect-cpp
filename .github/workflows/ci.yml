@@ -33,3 +33,15 @@ jobs:
       - name: Demo
         shell: bash
         run: ${{ matrix.exe }} --demo demo-out
+
+      # Prints the README feature samples from a real run. Exit codes 0 and 1 both count as a run here.
+      - name: Feature samples
+        shell: bash
+        run: |
+          X=${{ matrix.exe }}
+          $X --generate two-cubes demo-out/two_cubes.stl
+          $X --props --overhang 45 --build-volume 25x25x25 demo-out/two_cubes.stl || [ $? -eq 1 ]
+          $X --repair samples/mixed_defects.stl demo-out/mixed_fixed.stl || [ $? -eq 1 ]
+          $X --convert samples/pyramid.obj demo-out/pyramid_in.stl --units mm:in
+          $X --svg samples/pyramid.obj demo-out/pyramid.svg
+          head -c 400 demo-out/pyramid.svg

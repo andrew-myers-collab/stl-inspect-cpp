@@ -251,6 +251,334 @@ static void test_samples() {
     CHECK(mixed.open_edges == 2 && mixed.nonmanifold_edges == 1);
     CHECK(mixed.unique_vertices == 10 && mixed.edges == 20);
     CHECK(approx(mixed.surface_area, 700.0));
+    CHECK(mixed.shells == 1);  // the fin joins the cube on a shared edge
+}
+
+// ---------- feature round: shells, properties, printability, repair, units, SVG, OBJ ----------
+
+static Mesh reversed(Mesh m) {
+    for (stli::Triangle& t : m.tris) t = stli::make_triangle(t.v[0], t.v[2], t.v[1]);
+    return m;
+}
+
+static Mesh read_or_empty(const std::string& name) {
+    Mesh m;
+    std::string err;
+    if (!stli::read_mesh(std::string(SAMPLES_DIR) + "/" + name, m, err))
+        std::cerr << "cannot read sample " << name << ": " << err << "\n";
+    return m;
+}
+
+// Box of size sx x sy x sz, turned 30 deg about z, then 20 deg about x, then moved by (5, -3, 7).
+static Mesh rotated_box(double sx, double sy, double sz) {
+    const double pi = std::acos(-1.0);
+    const double a = 30.0 * pi / 180.0, b = 20.0 * pi / 180.0;
+    Mesh m = stli::make_cube(1.0);
+    for (stli::Triangle& t : m.tris) {
+        for (Vec3& p : t.v) {
+            Vec3 q{p[0] * sx, p[1] * sy, p[2] * sz};
+            Vec3 r{q[0] * std::cos(a) - q[1] * std::sin(a), q[0] * std::sin(a) + q[1] * std::cos(a), q[2]};
+            p = {r[0] + 5.0, r[1] * std::cos(b) - r[2] * std::sin(b) - 3.0, r[1] * std::sin(b) + r[2] * std::cos(b) + 7.0};
+        }
+        t = stli::make_triangle(t.v[0], t.v[1], t.v[2]);
+    }
+    return m;
+}
+
+static void test_shells() {
+    CHECK(stli::analyze(stli::make_cube(10.0)).shells == 1);
+    CHECK(stli::analyze(stli::make_cube_with_hole(10.0)).shells == 1);
+    CHECK(stli::analyze(stli::make_two_cubes(10.0)).shells == 2);
+    CHECK(stli::analyze(Mesh{}).shells == 0);
+    Mesh m = stli::make_two_cubes(10.0);
+    m.tris.push_back(stli::make_triangle({50, 50, 50}, {51, 50, 50}, {50, 51, 50}));  // loose triangle
+    CHECK(stli::analyze(m).shells == 3);
+}
+
+static void test_props_two_cubes() {
+    Mesh m = stli::make_two_cubes(10.0);
+    Report r = stli::analyze(m);
+    CHECK(r.watertight && r.pass());
+    CHECK(approx(r.signed_volume, 2000.0));
+    stli::Props p = stli::properties(m, r);
+    CHECK(p.shells == 2);
+    CHECK(p.com_basis == "volume");
+    CHECK(approx(p.center_of_mass[0], 15.0) && approx(p.center_of_mass[1], 5.0) && approx(p.center_of_mass[2], 15.0));
+    // The cubes sit on a 45 deg diagonal in X-Z, so the principal box is turned 45 deg about y.
+    const double s2 = std::sqrt(2.0);
+    CHECK(approx(p.principal_dims[0], 60.0 / s2));
+    CHECK(approx(p.principal_dims[1], 20.0 / s2));
+    CHECK(approx(p.principal_dims[2], 10.0));
+}
+
+static void test_props_cube_and_open() {
+    Mesh cube = stli::make_cube(10.0);
+    stli::Props p = stli::properties(cube, stli::analyze(cube));
+    CHECK(p.com_basis == "volume");
+    CHECK(approx(p.center_of_mass[0], 5.0) && approx(p.center_of_mass[2], 5.0));
+    CHECK(approx(p.principal_dims[0], 10.0) && approx(p.principal_dims[1], 10.0) && approx(p.principal_dims[2], 10.0));
+
+    // Open mesh: the center comes from the 5 remaining faces.
+    Mesh hole = stli::make_cube_with_hole(10.0);
+    stli::Props h = stli::properties(hole, stli::analyze(hole));
+    CHECK(h.com_basis == "surface");
+    CHECK(approx(h.center_of_mass[0], 5.0) && approx(h.center_of_mass[1], 5.0) && approx(h.center_of_mass[2], 4.0));
+
+    // Inside-out cube: the volume is negative but the center is the same.
+    Mesh inv = reversed(cube);
+    stli::Props q = stli::properties(inv, stli::analyze(inv));
+    CHECK(q.com_basis == "volume" && approx(q.center_of_mass[1], 5.0));
+
+    stli::Props e = stli::properties(Mesh{}, stli::analyze(Mesh{}));
+    CHECK(e.com_basis == "none" && e.shells == 0);
+}
+
+static void test_principal_rotated_box() {
+    Mesh m = rotated_box(20.0, 10.0, 4.0);
+    Report r = stli::analyze(m);
+    CHECK(r.watertight && approx(r.signed_volume, 800.0));
+    stli::Props p = stli::properties(m, r);
+    CHECK(approx(p.principal_dims[0], 20.0));
+    CHECK(approx(p.principal_dims[1], 10.0));
+    CHECK(approx(p.principal_dims[2], 4.0));
+    // Box center (10, 5, 2) after the same turn and move.
+    const double pi = std::acos(-1.0);
+    const double a = 30.0 * pi / 180.0, b = 20.0 * pi / 180.0;
+    double x = 10.0 * std::cos(a) - 5.0 * std::sin(a), y = 10.0 * std::sin(a) + 5.0 * std::cos(a);
+    CHECK(approx(p.center_of_mass[0], x + 5.0));
+    CHECK(approx(p.center_of_mass[1], y * std::cos(b) - 2.0 * std::sin(b) - 3.0));
+    CHECK(approx(p.center_of_mass[2], y * std::sin(b) + 2.0 * std::cos(b) + 7.0));
+    // The longest axis is the box x axis turned 30 deg about z, then 20 deg about x.
+    Vec3 ax{std::cos(a), std::sin(a) * std::cos(b), std::sin(a) * std::sin(b)};
+    CHECK(approx(std::fabs(stli::dot(p.principal_axes[0], ax)), 1.0));
+    // The world box is larger than the principal box.
+    CHECK((r.bbox_max[0] - r.bbox_min[0]) > 20.0);
+}
+
+static void test_overhang() {
+    stli::Printability p;
+    stli::overhang(stli::make_cube(10.0), 45.0, p);
+    CHECK(p.has_overhang && p.overhang_faces == 0 && approx(p.overhang_area, 0.0));  // bottom is on the bed
+
+    stli::overhang(stli::make_two_cubes(10.0), 45.0, p);
+    CHECK(p.overhang_faces == 2 && approx(p.overhang_area, 100.0));  // bottom of the floating cube
+
+    stli::overhang(stli::make_two_cubes(10.0), 90.0, p);
+    CHECK(p.overhang_faces == 0);
+
+    // One face with unit normal (0.8, 0, -0.6): 53.13 deg from vertical, area 2.5.
+    Mesh slope;
+    slope.tris.push_back(stli::make_triangle({0, 0, 5}, {0, 1, 5}, {3, 0, 9}));
+    CHECK(approx(slope.tris[0].normal[0], 0.8) && approx(slope.tris[0].normal[2], -0.6));
+    stli::overhang(slope, 45.0, p);
+    CHECK(p.overhang_faces == 0);
+    stli::overhang(slope, 30.0, p);
+    CHECK(p.overhang_faces == 1 && approx(p.overhang_area, 2.5));
+
+    stli::overhang(Mesh{}, 45.0, p);
+    CHECK(p.overhang_faces == 0);
+}
+
+static void test_build_fit() {
+    Report cube = stli::analyze(stli::make_cube(10.0));
+    stli::Printability p;
+    stli::build_fit(cube, {10.0, 10.0, 10.0}, p);
+    CHECK(p.has_build && p.fits && p.fits_rotated);
+    CHECK(!stli::extra_defect(&p));
+    stli::build_fit(cube, {9.0, 20.0, 20.0}, p);
+    CHECK(!p.fits && !p.fits_rotated);
+    CHECK(stli::extra_defect(&p));
+
+    Mesh slab = stli::make_cube(1.0);
+    for (stli::Triangle& t : slab.tris)
+        for (Vec3& v : t.v) v = {v[0] * 20.0, v[1] * 10.0, v[2] * 4.0};
+    stli::build_fit(stli::analyze(slab), {5.0, 25.0, 15.0}, p);
+    CHECK(!p.fits && p.fits_rotated);
+    CHECK(!stli::extra_defect(nullptr));
+}
+
+static void test_extra_output() {
+    Mesh m = stli::make_two_cubes(10.0);
+    Report r = stli::analyze(m);
+    // No extras: the same text and JSON as before this round.
+    CHECK(stli::format_text(r, "a.stl", "binary") == stli::format_text(r, "a.stl", "binary", nullptr, nullptr));
+    CHECK(stli::format_json(r, "a.stl", "binary") == stli::format_json(r, "a.stl", "binary", nullptr, nullptr));
+    CHECK(stli::format_text(r, "a.stl", "binary").find("Shells") == std::string::npos);
+
+    stli::Props p = stli::properties(m, r);
+    stli::Printability pt;
+    stli::overhang(m, 45.0, pt);
+    stli::build_fit(r, {25.0, 25.0, 25.0}, pt);
+    std::string t = stli::format_text(r, "a.stl", "binary", &p, &pt);
+    CHECK(t.find("  Shells:                2\n") != std::string::npos);
+    CHECK(t.find("  Center of mass:        15 5 15 (volume)\n") != std::string::npos);
+    CHECK(t.find("  Overhang area:         100 (2 faces past 45 deg)\n") != std::string::npos);
+    CHECK(t.find("  Build volume:          25 x 25 x 25: does not fit\n") != std::string::npos);
+    CHECK(t.find("Result:                FAIL (exceeds build volume)") != std::string::npos);
+
+    std::string j = stli::format_json(r, "a.stl", "binary", &p, &pt);
+    CHECK(j.find("\"shells\": 2, ") != std::string::npos);
+    CHECK(j.find("\"center_of_mass\": [15, 5, 15], \"center_of_mass_basis\": \"volume\"") != std::string::npos);
+    CHECK(j.find("\"overhang_area\": 100, \"overhang_faces\": 2") != std::string::npos);
+    CHECK(j.find("\"fits_build_volume\": false, \"fits_build_volume_rotated\": false") != std::string::npos);
+    CHECK(j.find("\"defects\": [\"exceeds build volume\"]") != std::string::npos);
+    CHECK(j.front() == '{' && j.back() == '}');
+}
+
+static void test_repair_flipped_face() {
+    stli::RepairStats st;
+    Mesh fixed = stli::repair(stli::make_flipped_face(10.0), 1e-6, st);
+    CHECK(st.removed_degenerate == 0 && st.removed_duplicate == 0);
+    CHECK(st.flipped == 2);
+    CHECK(st.normals_rewritten == 2);
+    Report r = stli::analyze(fixed);
+    CHECK(fixed.tris.size() == 12);
+    CHECK(r.pass() && approx(r.signed_volume, 1000.0));
+}
+
+static void test_repair_inside_out_per_shell() {
+    stli::RepairStats st;
+    Mesh fixed = stli::repair(reversed(stli::make_cube(10.0)), 1e-6, st);
+    CHECK(st.flipped == 12);
+    CHECK(stli::analyze(fixed).pass());
+
+    // Only the second cube is inside out. Each shell is turned outward on its own.
+    Mesh m = stli::make_cube(10.0);
+    Mesh top = reversed(stli::make_two_cubes(10.0));
+    m.tris.insert(m.tris.end(), top.tris.begin() + 12, top.tris.end());
+    Report before = stli::analyze(m);
+    CHECK(before.shells == 2 && approx(before.signed_volume, 0.0));
+    fixed = stli::repair(m, 1e-6, st);
+    CHECK(st.flipped == 12);
+    Report after = stli::analyze(fixed);
+    CHECK(after.pass() && approx(after.signed_volume, 2000.0));
+}
+
+static void test_repair_removes_bad_faces() {
+    Mesh m = stli::make_cube(10.0);
+    m.tris.push_back(stli::make_triangle({0, 0, 0}, {5, 0, 0}, {10, 0, 0}));  // collinear
+    m.tris.push_back(stli::make_triangle({1, 1, 1}, {1, 1, 1}, {2, 2, 2}));   // repeated vertex
+    m.tris.push_back(m.tris[0]);
+    m.tris.push_back(stli::make_triangle(m.tris[0].v[1], m.tris[0].v[2], m.tris[0].v[0]));
+    Vec3 n = m.tris[5].normal;
+    m.tris[5].normal = {-n[0], -n[1], -n[2]};  // wrong stored normal
+    stli::RepairStats st;
+    Mesh fixed = stli::repair(m, 1e-6, st);
+    CHECK(st.removed_degenerate == 2);
+    CHECK(st.removed_duplicate == 2);
+    CHECK(st.flipped == 0);
+    CHECK(st.normals_rewritten == 1);
+    CHECK(fixed.tris.size() == 12);
+    CHECK(stli::analyze(fixed).pass());
+}
+
+static void test_repair_open_patch_majority() {
+    Mesh m = stli::make_cube_with_hole(10.0);
+    m.tris[0] = stli::make_triangle(m.tris[0].v[0], m.tris[0].v[2], m.tris[0].v[1]);
+    CHECK(stli::analyze(m).orientation_conflicts == 3);
+    stli::RepairStats st;
+    Mesh fixed = stli::repair(m, 1e-6, st);
+    CHECK(st.flipped == 1);
+    Report r = stli::analyze(fixed);
+    CHECK(r.orientation_conflicts == 0 && r.inverted_faces == 0);
+    CHECK(r.open_edges == 4);  // repair does not fill holes
+}
+
+static void test_repair_sample() {
+    stli::RepairStats st;
+    Mesh fixed = stli::repair(read_or_empty("mixed_defects.stl"), 1e-6, st);
+    CHECK(st.removed_degenerate == 1 && st.removed_duplicate == 1);
+    CHECK(st.flipped == 0 && st.normals_rewritten == 0);
+    Report r = stli::analyze(fixed);
+    CHECK(fixed.tris.size() == 13);
+    CHECK(r.degenerate == 0 && r.duplicate == 0);
+    CHECK(r.nonmanifold_edges == 1 && !r.pass());  // the fin stays: repair does not cut geometry
+}
+
+static void test_units_and_convert() {
+    double f = 0.0;
+    CHECK(stli::unit_factor("in", "mm", f) && approx(f, 25.4));
+    CHECK(stli::unit_factor("mm", "in", f) && approx(f, 1.0 / 25.4));
+    CHECK(stli::unit_factor("m", "cm", f) && approx(f, 100.0));
+    CHECK(stli::unit_factor("ft", "in", f) && approx(f, 12.0));
+    CHECK(!stli::unit_factor("in", "furlong", f));
+    CHECK(!stli::unit_factor("", "mm", f));
+
+    Mesh m = read_or_empty("cube.stl");
+    CHECK(m.format == "ascii");
+    stli::unit_factor("in", "mm", f);
+    stli::scale_mesh(m, f);
+    Mesh bin;
+    std::string err;
+    CHECK(stli::parse_stl(stli::to_binary_stl(m), bin, err));
+    CHECK(bin.format == "binary");
+    Report r = stli::analyze(bin);
+    CHECK(approx(r.bbox_max[0], 254.0) && approx(r.bbox_max[2], 254.0));
+    CHECK(approx(r.signed_volume, 254.0 * 254.0 * 254.0));
+    CHECK(r.pass());
+
+    Mesh txt;
+    CHECK(stli::parse_stl(stli::to_ascii_stl(bin, "converted"), txt, err));
+    CHECK(txt.format == "ascii" && txt.tris.size() == 12);
+    CHECK(approx(stli::analyze(txt).bbox_max[1], 254.0));
+}
+
+static std::size_t count_char(const std::string& s, char c) {
+    std::size_t n = 0;
+    for (char x : s) n += (x == c) ? 1 : 0;
+    return n;
+}
+
+static void test_svg() {
+    std::string s = stli::to_svg(stli::make_cube(10.0));
+    CHECK(s.rfind("<svg xmlns=\"http://www.w3.org/2000/svg\"", 0) == 0);
+    CHECK(s.size() > 7 && s.substr(s.size() - 7) == "</svg>\n");
+    CHECK(s.find("width=\"800.00\" height=\"300.00\"") != std::string::npos);
+    CHECK(s.find(">front (X-Z)<") != std::string::npos);
+    CHECK(s.find(">top (X-Y)<") != std::string::npos);
+    CHECK(s.find(">right (Y-Z)<") != std::string::npos);
+    CHECK(count_char(s, 'M') == 3 * 18);  // 18 unique edges in each of 3 views
+    CHECK(count_char(s, 'L') == 3 * 18);
+    // The front view puts the bottom-left cube corner at the bottom-left of the first panel.
+    CHECK(s.find("M20.00 280.00L") != std::string::npos);
+
+    std::string p = stli::to_svg(read_or_empty("pyramid.obj"));
+    CHECK(count_char(p, 'M') == 3 * 9);
+
+    std::string e = stli::to_svg(Mesh{});
+    CHECK(count_char(e, 'M') == 0 && e.substr(e.size() - 7) == "</svg>\n");
+}
+
+static void test_obj() {
+    Mesh m = read_or_empty("pyramid.obj");
+    CHECK(m.format == "obj");
+    CHECK(m.tris.size() == 6);  // the quad base becomes 2 triangles
+    Report r = stli::analyze(m);
+    CHECK(r.unique_vertices == 5 && r.edges == 9);
+    CHECK(r.pass());
+    CHECK(approx(r.signed_volume, 200.0));
+    CHECK(approx(r.surface_area, 100.0 + 20.0 * std::sqrt(61.0)));
+    stli::Props p = stli::properties(m, r);
+    CHECK(approx(p.center_of_mass[0], 5.0) && approx(p.center_of_mass[1], 5.0) && approx(p.center_of_mass[2], 1.5));
+    CHECK(approx(p.principal_dims[0], 10.0) && approx(p.principal_dims[1], 10.0) && approx(p.principal_dims[2], 6.0));
+
+    std::string err;
+    Mesh q;
+    CHECK(stli::parse_obj("# comment\r\nv 0 0 0\r\nv 1 0 0\r\nv 1 1 0\r\nv 0 1 0 # corner\r\nf -4 -3 -2 -1\r\n", q, err));
+    CHECK(q.tris.size() == 2 && approx(q.tris[0].normal[2], 1.0));
+
+    CHECK(!stli::parse_obj("v 0 0 0\nv 1 0 0\nf 1 2\n", q, err));
+    CHECK(err.find("line 3") != std::string::npos);
+    CHECK(!stli::parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n", q, err));
+    CHECK(!stli::parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n", q, err));
+    CHECK(!stli::parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 -4\n", q, err));
+    CHECK(!stli::parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 x\n", q, err));
+    CHECK(!stli::parse_obj("v 0 zero 0\n", q, err));
+
+    // read_mesh keeps STL files on the STL reader.
+    Mesh s = read_or_empty("cube.stl");
+    CHECK(s.format == "ascii" && s.tris.size() == 12);
+    CHECK(!stli::read_mesh("this/file/does/not/exist.obj", q, err));
 }
 
 int main() {
@@ -272,6 +600,21 @@ int main() {
     test_json();
     test_text();
     test_samples();
+    test_shells();
+    test_props_two_cubes();
+    test_props_cube_and_open();
+    test_principal_rotated_box();
+    test_overhang();
+    test_build_fit();
+    test_extra_output();
+    test_repair_flipped_face();
+    test_repair_inside_out_per_shell();
+    test_repair_removes_bad_faces();
+    test_repair_open_patch_majority();
+    test_repair_sample();
+    test_units_and_convert();
+    test_svg();
+    test_obj();
     std::cout << g_pass << " checks passed, " << g_fail << " failed\n";
     return g_fail == 0 ? 0 : 1;
 }

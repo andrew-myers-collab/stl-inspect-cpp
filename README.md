@@ -6,7 +6,9 @@ A 3D printer slicer can fail, or print a bad part, when the STL mesh has holes, 
 triangles, edges shared by more than two faces, or faces wound the wrong way. `stl-inspect` is a small
 C++17 command-line tool that reads binary and ASCII STL files, reports the basic geometry (triangle count,
 bounding box, surface area, signed volume) and the common mesh defects, and returns a nonzero exit code
-when it finds a defect. That makes it usable as a gate in a build or CI pipeline. It uses only the
+when it finds a defect. That makes it usable as a gate in a build or CI pipeline. It can also read
+Wavefront OBJ, report shells and mass properties, check printability, repair simple defects, convert
+between binary and ASCII STL with a unit scale, and draw an SVG wireframe. It uses only the
 C++ standard library.
 
 ## Quick start
@@ -27,6 +29,12 @@ stl-inspect samples/cube.stl samples/flipped_face.stl       # text report
 stl-inspect --json samples/mixed_defects.stl                # JSON report
 stl-inspect --weld 0.001 part.stl                           # merge vertices closer than 0.001
 stl-inspect --generate cube-hole hole.stl --ascii --size 20 # write a synthetic mesh
+stl-inspect samples/pyramid.obj                             # OBJ input (any command that takes a mesh)
+stl-inspect --props samples/pyramid.obj                     # shells, center of mass, principal dims
+stl-inspect --overhang 45 --build-volume 220x220x250 part.stl
+stl-inspect --repair samples/flipped_face.stl fixed.stl     # write a repaired copy
+stl-inspect --convert samples/cube.stl cube_mm.stl --units in:mm   # binary out; --ascii for text
+stl-inspect --svg samples/pyramid.obj pyramid.svg           # orthographic wireframe
 ```
 
 Exit codes: `0` no defects, `1` defects found, `2` usage error or unreadable file.
@@ -60,6 +68,83 @@ File: samples/flipped_face.stl (ascii)
 `--json` writes `{"files": [ {...}, ... ]}` with one object per file. Each object has the same fields
 plus `"pass"` and a `"defects"` list. An unreadable file gives `{"file": ..., "error": ...}`.
 
+Without the new options (`--props`, `--overhang`, `--build-volume`) the text and JSON output is
+byte for byte the same as before. With them, extra lines go in before `Result:` and extra JSON keys go
+in before `"pass"`. A unit test checks this.
+
+## Shells and mass properties (`--props`)
+
+- **Shells**: groups of faces joined by shared edges (union-find over the welded edges). Degenerate and
+  duplicate faces are left out, as in the other checks. JSON key `shells`.
+- **Center of mass**: the solid centroid (sum of signed tetrahedra) when the mesh is watertight and has a
+  nonzero volume. Otherwise the area-weighted centroid of the surface. The basis is printed as
+  `(volume)` or `(surface)`. An inside-out mesh still gives the correct center.
+- **Principal dims**: the surface covariance matrix is diagonalized with Jacobi rotations. The box
+  around the vertices along those axes is reported, largest side first. If the world-axis box is not
+  smaller than that box, the world-axis box is used, so symmetric parts (cube, square pyramid) keep their
+  natural sizes.
+
+Expected output of `stl-inspect --props --overhang 45 --build-volume 25x25x25 two_cubes.stl` after
+`stl-inspect --generate two-cubes two_cubes.stl` (pending CI: these lines come from the unit tests and a
+reading of the code, not from a captured run; the CI "Feature samples" step prints the real output):
+
+```text
+  Shells:                2
+  Center of mass:        15 5 15 (volume)
+  Principal dims:        42.4264069 x 14.1421356 x 10
+  Overhang area:         100 (2 faces past 45 deg)
+  Build volume:          25 x 25 x 25: does not fit
+  Result:                FAIL (exceeds build volume)
+```
+
+The two cubes sit on a 45 degree diagonal in X-Z, so the principal box turns 45 degrees about Y
+(60/sqrt(2) x 20/sqrt(2) x 10).
+
+## Printability (`--overhang DEG`, `--build-volume XxYxZ`)
+
+- **Overhang area**: total area of faces that face down more steeply than `DEG` from vertical. In
+  numbers: unit normal z below `-sin(DEG)`. Faces that touch only the lowest z (the bed) do not count.
+  A 45 degree threshold is a common slicer default. This is a report only; it does not change the exit code.
+- **Build volume**: the bounding box must fit inside `X x Y x Z` as placed. If it does not fit, the
+  result is `FAIL (exceeds build volume)` and the exit code is 1. The output also says when the part
+  would fit after the axes are swapped in 90 degree steps (`fits only when rotated`).
+
+## Repair (`--repair IN OUT.stl [--ascii] [--weld TOL]`)
+
+1. Remove degenerate and duplicate triangles (same rules as the checks).
+2. Group the faces into patches joined by 2-face edges and walk each patch breadth first. Each face
+   gets a flag: wound like the first face of the patch, or against it.
+3. A closed patch is turned so that its signed volume is positive. An open patch keeps its majority
+   winding and flips the smaller group.
+4. Recompute every stored normal from the winding.
+5. Write the new file, read it back, and print the normal report for it.
+
+The exit code is 0 when the repaired file passes. Repair does not fill holes, split non-manifold edges
+or move vertices, so `samples/mixed_defects.stl` still fails after repair (its fin stays). Expected
+counts for that file (pending CI): removed degenerate 1, removed duplicate 1, flipped 0, normals
+rewritten 0, 13 triangles left.
+
+## Conversion (`--convert IN OUT.stl [--ascii] [--scale F | --units FROM:TO]`)
+
+Reads STL or OBJ and writes binary STL, or ASCII STL with `--ascii`. `--scale F` multiplies every
+coordinate by `F > 0`. `--units FROM:TO` sets `F` from a unit pair; units are `mm`, `cm`, `m`, `in` and
+`ft` (so `in:mm` is 25.4). Normals do not change under a uniform positive scale. Binary STL stores 32-bit
+floats, so large scale factors can lose precision.
+
+## SVG wireframe (`--svg IN OUT.svg`)
+
+Writes one SVG with three orthographic views side by side: front (X-Z), top (X-Y) and right (Y-Z).
+Each unique welded edge is drawn once per view as one `<path>`. All views share one scale: the largest
+dimension of the part is 240 px. There is no hidden-line removal, so edges at the back show through.
+
+## OBJ input
+
+Any command that takes a mesh reads Wavefront OBJ when the file name ends in `.obj` (any case).
+Only `v` and `f` lines are used. Face tokens can be `7`, `7/2`, `7//3` or `7/2/3`, and negative indices
+count back from the last vertex. Polygons with more than 3 corners are split into a triangle fan, so they
+must be convex. `#` starts a comment. `samples/pyramid.obj` is a square pyramid with a quad base that
+uses all of these forms. The format is printed as `(obj)`.
+
 ## Checks
 
 | Check | How it works |
@@ -81,13 +166,15 @@ plus `"pass"` and a `"defects"` list. An unreadable file gives `{"file": ..., "e
 - `cube`: a closed cube, 12 triangles. Passes.
 - `cube-hole`: the cube without its top face. 4 open edges.
 - `flipped-face`: the cube with the top face wound the wrong way. 4 orientation conflicts, 2 inverted faces.
+- `two-cubes`: the cube plus a second cube two sizes away along X and Z, so it floats. 2 shells, passes.
 
-`samples/` holds ASCII copies of these three plus `mixed_defects.stl` (one degenerate triangle,
-one duplicate, one fin that makes a non-manifold edge and 2 open edges).
+`samples/` holds ASCII copies of the first three plus `mixed_defects.stl` (one degenerate triangle,
+one duplicate, one fin that makes a non-manifold edge and 2 open edges) and `pyramid.obj`.
 
 ## Design notes
 
-- One library (`src/stl.cpp`, `src/stl.h`) holds parsing, writing, analysis, output and the generators.
+- One library holds the logic: `src/stl.cpp` has STL parsing, writing, analysis, output and the
+  generators; `src/ops.cpp` has the OBJ reader, mass properties, printability, repair, units and SVG.
   `src/main.cpp` is only argument handling.
 - Binary values are decoded byte by byte as little endian, so the code does not depend on host byte order.
 - Topology uses `std::map` keyed on welded vertex ids. This is O(n log n) and simple; a hash map would be
@@ -99,7 +186,15 @@ one duplicate, one fin that makes a non-manifold edge and 2 open edges).
 
 - The code is compiled and tested only in GitHub Actions (`.github/workflows/ci.yml`, Linux GCC and
   Windows MSVC). Other compilers and platforms are not tested.
-- No self-intersection check, no hole repair, no shell count, no unit detection.
+- The feature-round code (shells, properties, printability, repair, conversion, SVG, OBJ) was written
+  without a local compiler. Its unit and CLI tests run only in GitHub Actions; the sample output above is
+  pending CI.
+- No self-intersection check, no hole filling, no unit detection (`--units` is a stated conversion).
+- Mass properties count every triangle, including degenerate and duplicate ones. Repair first for a clean value.
+- Overhang ignores support from other parts of the mesh: a downward face directly above another
+  surface still counts.
+- OBJ: no materials, groups, curves or line continuation (`\`). Vertices must come before the faces that
+  use them.
 - The weld grid can split two points that are closer than the tolerance but fall on either side of a
   grid line. Coordinates divided by the tolerance must fit in a 64-bit integer.
 - The inverted-face count is a majority vote per patch. On a mesh where half the faces are flipped,
