@@ -11,7 +11,7 @@ else()
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-add_library(stlcore STATIC src/stl.cpp)
+add_library(stlcore STATIC src/stl.cpp src/ops.cpp)
 target_include_directories(stlcore PUBLIC src)
 
 add_executable(stl-inspect src/main.cpp)
@@ -36,3 +36,53 @@ add_test(NAME cli_missing_file COMMAND stl-inspect ${CMAKE_CURRENT_SOURCE_DIR}/s
 set_tests_properties(cli_missing_file PROPERTIES WILL_FAIL TRUE)
 add_test(NAME cli_generate COMMAND stl-inspect --generate cube-hole ${CMAKE_CURRENT_BINARY_DIR}/gen_hole.stl --ascii)
 add_test(NAME cli_demo COMMAND stl-inspect --demo ${CMAKE_CURRENT_BINARY_DIR}/demo-out)
+
+# Feature round CLI checks.
+set(SMP ${CMAKE_CURRENT_SOURCE_DIR}/samples)
+set(OUT ${CMAKE_CURRENT_BINARY_DIR})
+
+# OBJ input and --props (shells, center of mass, principal dims).
+add_test(NAME cli_obj_clean COMMAND stl-inspect ${SMP}/pyramid.obj)
+add_test(NAME cli_props COMMAND stl-inspect --props ${SMP}/pyramid.obj)
+set_tests_properties(cli_props PROPERTIES PASS_REGULAR_EXPRESSION "Center of mass: +5 5 1.5 \\(volume\\)")
+
+add_test(NAME cli_gen_two_cubes COMMAND stl-inspect --generate two-cubes ${OUT}/two_cubes.stl)
+set_tests_properties(cli_gen_two_cubes PROPERTIES FIXTURES_SETUP two_cubes)
+add_test(NAME cli_shells_json COMMAND stl-inspect --json --props ${OUT}/two_cubes.stl)
+set_tests_properties(cli_shells_json PROPERTIES FIXTURES_REQUIRED two_cubes PASS_REGULAR_EXPRESSION "\"shells\": 2, ")
+
+# Printability: overhang area and build volume.
+add_test(NAME cli_overhang COMMAND stl-inspect --overhang 45 ${OUT}/two_cubes.stl)
+set_tests_properties(cli_overhang PROPERTIES FIXTURES_REQUIRED two_cubes
+  PASS_REGULAR_EXPRESSION "Overhang area: +100 \\(2 faces past 45 deg\\)")
+add_test(NAME cli_build_volume_fits COMMAND stl-inspect --build-volume 220x220x250 ${SMP}/cube.stl)
+add_test(NAME cli_build_volume_too_small COMMAND stl-inspect --build-volume 5x5x5 ${SMP}/cube.stl)
+set_tests_properties(cli_build_volume_too_small PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli_build_volume_text COMMAND stl-inspect --build-volume 5x5x5 ${SMP}/cube.stl)
+set_tests_properties(cli_build_volume_text PROPERTIES PASS_REGULAR_EXPRESSION "FAIL \\(exceeds build volume\\)")
+add_test(NAME cli_build_volume_bad_arg COMMAND stl-inspect --build-volume 5x5 ${SMP}/cube.stl)
+set_tests_properties(cli_build_volume_bad_arg PROPERTIES WILL_FAIL TRUE)
+
+# Repair: the flipped face is fixed, and the new file passes on its own.
+add_test(NAME cli_repair COMMAND stl-inspect --repair ${SMP}/flipped_face.stl ${OUT}/repaired.stl)
+set_tests_properties(cli_repair PROPERTIES FIXTURES_SETUP repaired PASS_REGULAR_EXPRESSION "Flipped faces: +2")
+add_test(NAME cli_repaired_file_passes COMMAND stl-inspect ${OUT}/repaired.stl)
+set_tests_properties(cli_repaired_file_passes PROPERTIES FIXTURES_REQUIRED repaired)
+add_test(NAME cli_repair_keeps_fin COMMAND stl-inspect --repair ${SMP}/mixed_defects.stl ${OUT}/mixed_fixed.stl --ascii)
+set_tests_properties(cli_repair_keeps_fin PROPERTIES WILL_FAIL TRUE)
+
+# Conversion with a unit scale: a 10 in cube becomes a 254 mm cube in binary STL.
+add_test(NAME cli_convert COMMAND stl-inspect --convert ${SMP}/cube.stl ${OUT}/cube_mm.stl --units in:mm)
+set_tests_properties(cli_convert PROPERTIES FIXTURES_SETUP converted)
+add_test(NAME cli_converted_size COMMAND stl-inspect ${OUT}/cube_mm.stl)
+set_tests_properties(cli_converted_size PROPERTIES FIXTURES_REQUIRED converted
+  PASS_REGULAR_EXPRESSION "Size: +254 x 254 x 254")
+add_test(NAME cli_convert_obj_to_ascii COMMAND stl-inspect --convert ${SMP}/pyramid.obj ${OUT}/pyramid.stl --ascii --scale 2)
+add_test(NAME cli_convert_bad_units COMMAND stl-inspect --convert ${SMP}/cube.stl ${OUT}/bad.stl --units in:furlong)
+set_tests_properties(cli_convert_bad_units PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli_repair_rejects_scale COMMAND stl-inspect --repair ${SMP}/cube.stl ${OUT}/x.stl --scale 2)
+set_tests_properties(cli_repair_rejects_scale PROPERTIES WILL_FAIL TRUE)
+
+# SVG wireframe.
+add_test(NAME cli_svg COMMAND stl-inspect --svg ${SMP}/pyramid.obj ${OUT}/pyramid.svg)
+set_tests_properties(cli_svg PROPERTIES PASS_REGULAR_EXPRESSION "wrote .*pyramid.svg \\(svg, front/top/right views, 6 triangles\\)")

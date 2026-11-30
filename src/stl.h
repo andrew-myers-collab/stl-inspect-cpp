@@ -10,6 +10,12 @@ namespace stli {
 
 using Vec3 = std::array<double, 3>;
 
+inline Vec3 sub(const Vec3& a, const Vec3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+inline Vec3 cross(const Vec3& a, const Vec3& b) {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+inline double dot(const Vec3& a, const Vec3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
 struct Triangle {
     Vec3 normal{};                // normal as stored in the file (can be zero)
     std::array<Vec3, 3> v{};      // vertices in file order
@@ -17,7 +23,7 @@ struct Triangle {
 
 struct Mesh {
     std::vector<Triangle> tris;
-    std::string format = "memory";  // "binary", "ascii" or "memory"
+    std::string format = "memory";  // "binary", "ascii", "obj" or "memory"
 };
 
 // Parse STL bytes. Binary is detected by the size check, ASCII by the "solid" keyword.
@@ -45,6 +51,7 @@ struct Report {
     bool inside_out = false;
     std::size_t normal_mismatch = 0;        // stored normal points against the winding normal
     bool watertight = false;
+    std::size_t shells = 0;                 // groups of kept faces joined by shared edges
 
     std::vector<std::string> defects() const;
     bool pass() const { return defects().empty(); }
@@ -65,6 +72,64 @@ Triangle make_triangle(const Vec3& a, const Vec3& b, const Vec3& c);
 Mesh make_cube(double size);
 Mesh make_cube_with_hole(double size);   // top face removed
 Mesh make_flipped_face(double size);     // top face wound the wrong way
+Mesh make_two_cubes(double size);       // a cube on the bed plus a second cube that floats above it
 bool make_named(const std::string& kind, double size, Mesh& mesh);
+
+// ---------- features in ops.cpp ----------
+
+// Wavefront OBJ: "v" and "f" lines only. Polygons are split into a triangle fan.
+bool parse_obj(const std::string& data, Mesh& mesh, std::string& err);
+// Read OBJ when the path ends in ".obj" (any case), else STL.
+bool read_mesh(const std::string& path, Mesh& mesh, std::string& err);
+
+// Mass properties. The center of mass uses the enclosed volume when the mesh is watertight
+// and has a nonzero volume, else the surface area.
+struct Props {
+    std::size_t shells = 0;
+    Vec3 center_of_mass{};
+    std::string com_basis = "none";       // "volume", "surface" or "none"
+    Vec3 principal_dims{};                // box size along the principal axes, largest first
+    std::array<Vec3, 3> principal_axes{};  // unit axis for each entry of principal_dims
+};
+Props properties(const Mesh& mesh, const Report& r);
+
+// Printability. Overhang: a face that is not on the bed (the lowest z) and whose surface is more than
+// max_angle_deg from vertical while it faces down. Build volume: the bounding box must fit as placed.
+struct Printability {
+    bool has_overhang = false;
+    double overhang_deg = 45.0;
+    double overhang_area = 0.0;
+    std::size_t overhang_faces = 0;
+    bool has_build = false;
+    Vec3 build{};
+    bool fits = false;          // fits with the mesh as placed
+    bool fits_rotated = false;  // fits after the axes are swapped in 90 degree steps
+};
+void overhang(const Mesh& mesh, double max_angle_deg, Printability& p);
+void build_fit(const Report& r, const Vec3& build, Printability& p);
+
+// Report output with optional extra blocks. Null pointers give the same text as format_text/format_json.
+std::string format_text(const Report& r, const std::string& name, const std::string& format, const Props* props,
+                        const Printability* print);
+std::string format_json(const Report& r, const std::string& name, const std::string& format, const Props* props,
+                        const Printability* print);
+bool extra_defect(const Printability* print);  // true when the mesh does not fit the build volume
+
+// Repair: drop degenerate and duplicate faces (same rules as analyze), make the winding consistent
+// in each patch of faces joined by 2-face edges, turn closed patches outward, and rewrite all normals.
+struct RepairStats {
+    std::size_t removed_degenerate = 0;
+    std::size_t removed_duplicate = 0;
+    std::size_t flipped = 0;
+    std::size_t normals_rewritten = 0;  // stored normals that changed
+};
+Mesh repair(const Mesh& mesh, double weld_tol, RepairStats& stats);
+
+// Unit scale factor. Units: mm, cm, m, in, ft.
+bool unit_factor(const std::string& from, const std::string& to, double& factor);
+void scale_mesh(Mesh& mesh, double factor);  // factor must be > 0
+
+// Orthographic wireframe: front (X-Z), top (X-Y) and right (Y-Z) views side by side.
+std::string to_svg(const Mesh& mesh, double weld_tol = 1e-6);
 
 }  // namespace stli

@@ -10,3 +10,5 @@ CMakeUserPresets.json
 *.exe
 *.pdb
 *.ilk
+!samples/*.obj
+ci-out/
