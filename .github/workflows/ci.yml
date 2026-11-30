@@ -45,3 +45,19 @@ jobs:
           $X --convert samples/pyramid.obj demo-out/pyramid_in.stl --units mm:in
           $X --svg samples/pyramid.obj demo-out/pyramid.svg
           head -c 400 demo-out/pyramid.svg
+
+      # README image: the wireframe of one synthetic mesh, from the Linux job only.
+      - name: Wireframe sample
+        if: matrix.name == 'linux-gcc'
+        shell: bash
+        run: |
+          mkdir -p ci-out
+          ${{ matrix.exe }} --generate two-cubes ci-out/two_cubes.stl
+          ${{ matrix.exe }} --svg ci-out/two_cubes.stl ci-out/wireframe.svg
+
+      - name: Upload samples
+        if: matrix.name == 'linux-gcc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: samples
+          path: ci-out/

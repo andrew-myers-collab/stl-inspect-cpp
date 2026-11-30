@@ -84,11 +84,28 @@ in before `"pass"`. A unit test checks this.
   smaller than that box, the world-axis box is used, so symmetric parts (cube, square pyramid) keep their
   natural sizes.
 
-Expected output of `stl-inspect --props --overhang 45 --build-volume 25x25x25 two_cubes.stl` after
-`stl-inspect --generate two-cubes two_cubes.stl` (pending CI: these lines come from the unit tests and a
-reading of the code, not from a captured run; the CI "Feature samples" step prints the real output):
+Output of `stl-inspect --props --overhang 45 --build-volume 25x25x25 demo-out/two_cubes.stl` after
+`stl-inspect --generate two-cubes demo-out/two_cubes.stl`, from the "Feature samples" step of the
+GitHub Actions Linux GCC job:
 
 ```text
+File: demo-out/two_cubes.stl (binary)
+  Triangles:             24
+  Unique vertices:       16
+  Edges:                 36
+  Bounding box min:      0 0 0
+  Bounding box max:      30 10 30
+  Size:                  30 x 10 x 30
+  Surface area:          1200
+  Signed volume:         2000
+  Degenerate triangles:  0
+  Duplicate triangles:   0
+  Open edges:            0
+  Non-manifold edges:    0
+  Watertight:            yes
+  Orientation conflicts: 0
+  Inverted faces:        0
+  Normal mismatches:     0
   Shells:                2
   Center of mass:        15 5 15 (volume)
   Principal dims:        42.4264069 x 14.1421356 x 10
@@ -120,9 +137,38 @@ The two cubes sit on a 45 degree diagonal in X-Z, so the principal box turns 45 
 5. Write the new file, read it back, and print the normal report for it.
 
 The exit code is 0 when the repaired file passes. Repair does not fill holes, split non-manifold edges
-or move vertices, so `samples/mixed_defects.stl` still fails after repair (its fin stays). Expected
-counts for that file (pending CI): removed degenerate 1, removed duplicate 1, flipped 0, normals
-rewritten 0, 13 triangles left.
+or move vertices, so `samples/mixed_defects.stl` still fails after repair (its fin stays). Output of
+`stl-inspect --repair samples/mixed_defects.stl demo-out/mixed_fixed.stl` from the same CI step:
+
+```text
+Repair: samples/mixed_defects.stl -> demo-out/mixed_fixed.stl
+  Removed degenerate:    1
+  Removed duplicate:     1
+  Flipped faces:         0
+  Normals rewritten:     0
+
+File: demo-out/mixed_fixed.stl (binary)
+  Triangles:             13
+  Unique vertices:       9
+  Edges:                 20
+  Bounding box min:      0 -10 0
+  Bounding box max:      10 10 10
+  Size:                  10 x 20 x 10
+  Surface area:          650
+  Signed volume:         1000
+  Degenerate triangles:  0
+  Duplicate triangles:   0
+  Open edges:            2
+  Non-manifold edges:    1
+  Watertight:            no
+  Orientation conflicts: 0
+  Inverted faces:        0
+  Normal mismatches:     0
+  Result:                FAIL (open edges, non-manifold edges)
+```
+
+The fix for a flipped face is checked in CTest (`cli_repair` reports 2 flipped faces on
+`samples/flipped_face.stl`, and `cli_repaired_file_passes` checks the new file).
 
 ## Conversion (`--convert IN OUT.stl [--ascii] [--scale F | --units FROM:TO]`)
 
@@ -131,11 +177,25 @@ coordinate by `F > 0`. `--units FROM:TO` sets `F` from a unit pair; units are `m
 `ft` (so `in:mm` is 25.4). Normals do not change under a uniform positive scale. Binary STL stores 32-bit
 floats, so large scale factors can lose precision.
 
+Output of `stl-inspect --convert samples/pyramid.obj demo-out/pyramid_in.stl --units mm:in` from CI:
+
+```text
+wrote demo-out/pyramid_in.stl (6 triangles, binary, scale 0.0393701)
+```
+
+The printed scale is rounded to 6 significant digits; the conversion uses the full value 1/25.4.
+
 ## SVG wireframe (`--svg IN OUT.svg`)
 
 Writes one SVG with three orthographic views side by side: front (X-Z), top (X-Y) and right (Y-Z).
 Each unique welded edge is drawn once per view as one `<path>`. All views share one scale: the largest
 dimension of the part is 240 px. There is no hidden-line removal, so edges at the back show through.
+An edge that points straight at the viewer becomes a zero-length segment in that view.
+
+Wireframe of the `two-cubes` synthetic mesh, written by the CI Linux job
+(`stl-inspect --svg ci-out/two_cubes.stl ci-out/wireframe.svg`, uploaded as the `samples` artifact):
+
+![Front, top and right wireframe views of two cubes](docs/wireframe.svg)
 
 ## OBJ input
 
@@ -180,15 +240,13 @@ one duplicate, one fin that makes a non-manifold edge and 2 open edges) and `pyr
 - Topology uses `std::map` keyed on welded vertex ids. This is O(n log n) and simple; a hash map would be
   faster on very large meshes.
 - Tests are a plain executable (`tests/test_stl.cpp`) with a small `CHECK` macro, registered with CTest.
-  CTest also runs the CLI to check its exit codes and JSON output.
+  CTest also runs the CLI to check its exit codes and output. The CI run has 25 CTest tests (1 unit
+  executable and 24 CLI tests), and all 25 pass on Linux GCC and Windows MSVC.
 
 ## Limits
 
 - The code is compiled and tested only in GitHub Actions (`.github/workflows/ci.yml`, Linux GCC and
   Windows MSVC). Other compilers and platforms are not tested.
-- The feature-round code (shells, properties, printability, repair, conversion, SVG, OBJ) was written
-  without a local compiler. Its unit and CLI tests run only in GitHub Actions; the sample output above is
-  pending CI.
 - No self-intersection check, no hole filling, no unit detection (`--units` is a stated conversion).
 - Mass properties count every triangle, including degenerate and duplicate ones. Repair first for a clean value.
 - Overhang ignores support from other parts of the mesh: a downward face directly above another
