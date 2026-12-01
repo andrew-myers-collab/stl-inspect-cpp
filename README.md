@@ -35,6 +35,9 @@ stl-inspect --overhang 45 --build-volume 220x220x250 part.stl
 stl-inspect --repair samples/flipped_face.stl fixed.stl     # write a repaired copy
 stl-inspect --convert samples/cube.stl cube_mm.stl --units in:mm   # binary out; --ascii for text
 stl-inspect --svg samples/pyramid.obj pyramid.svg           # orthographic wireframe
+stl-inspect --self-intersect samples/overlap_cubes.obj      # count crossing triangle pairs
+stl-inspect --repair samples/cube_hole.stl closed.stl --fill-holes   # repair and close simple holes
+stl-inspect --props --props-clean samples/mixed_defects.stl # properties without bad faces
 ```
 
 Exit codes: `0` no defects, `1` defects found, `2` usage error or unreadable file.
@@ -68,7 +71,7 @@ File: samples/flipped_face.stl (ascii)
 `--json` writes `{"files": [ {...}, ... ]}` with one object per file. Each object has the same fields
 plus `"pass"` and a `"defects"` list. An unreadable file gives `{"file": ..., "error": ...}`.
 
-Without the new options (`--props`, `--overhang`, `--build-volume`) the text and JSON output is
+Without the new options (`--props`, `--props-clean`, `--overhang`, `--build-volume`, `--self-intersect`) the text and JSON output is
 byte for byte the same as before. With them, extra lines go in before `Result:` and extra JSON keys go
 in before `"pass"`. A unit test checks this.
 
@@ -117,6 +120,18 @@ File: demo-out/two_cubes.stl (binary)
 The two cubes sit on a 45 degree diagonal in X-Z, so the principal box turns 45 degrees about Y
 (60/sqrt(2) x 20/sqrt(2) x 10).
 
+### Clean properties (`--props-clean`)
+
+By default the report and the properties count every triangle, including degenerate and duplicate
+ones. With `--props --props-clean`, the tool first removes degenerate and duplicate faces with the
+same rules as the checks, then computes the report and the properties on the clean mesh. The output
+adds `Props clean: yes` and the JSON key `"props_clean": true`. `--props-clean` without `--props` is a
+usage error (exit 2).
+
+On `samples/mixed_defects.stl` the surface area goes from 700 to 650 and the surface center of mass
+moves up (z from 3000/700 to 3000/650). The signed volume stays 1000, because both dropped faces lie
+in the z = 0 plane and add no volume against the origin. The fin stays, so the result is still FAIL.
+
 ## Printability (`--overhang DEG`, `--build-volume XxYxZ`)
 
 - **Overhang area**: total area of faces that face down more steeply than `DEG` from vertical. In
@@ -126,7 +141,29 @@ The two cubes sit on a 45 degree diagonal in X-Z, so the principal box turns 45 
   result is `FAIL (exceeds build volume)` and the exit code is 1. The output also says when the part
   would fit after the axes are swapped in 90 degree steps (`fits only when rotated`).
 
-## Repair (`--repair IN OUT.stl [--ascii] [--weld TOL]`)
+## Self-intersection (`--self-intersect [N]`)
+
+Counts the pairs of triangles that cross each other. `N` is a triangle cap (default 5000), because
+the check compares every pair (O(n^2)).
+
+1. Leave out degenerate triangles.
+2. For each pair `i < j`, skip it when the bounding boxes do not overlap or the two triangles share a
+   welded vertex (so neighbors and duplicates do not count).
+3. Test each edge of one triangle against the other triangle, and the other way around, with the
+   Moller-Trumbore test in segment form: `0 < t < 1` and the hit point strictly inside the triangle.
+   The tolerance is `1e-9`, relative to the edge lengths.
+4. Count a pair once.
+
+Coplanar touching is not counted: an edge that lies in the plane of the other triangle is treated as
+parallel. Contact only on an edge or a corner is not counted either.
+
+The text report adds `Self-intersections: K` and the JSON key `"self_intersections": K`. A count above 0
+adds `self-intersections` to the defects (exit 1). When the mesh has more than `N` triangles, the
+line is `Self-intersections: skipped (N triangles cap)`, the JSON value is `null`, and the check does
+not fail. `samples/overlap_cubes.obj` holds two clean cubes that cross each other: it passes without
+the option and fails with it.
+
+## Repair (`--repair IN OUT.stl [--ascii] [--weld TOL] [--fill-holes [MAX]]`)
 
 1. Remove degenerate and duplicate triangles (same rules as the checks).
 2. Group the faces into patches joined by 2-face edges and walk each patch breadth first. Each face
@@ -134,10 +171,34 @@ The two cubes sit on a 45 degree diagonal in X-Z, so the principal box turns 45 
 3. A closed patch is turned so that its signed volume is positive. An open patch keeps its majority
    winding and flips the smaller group.
 4. Recompute every stored normal from the winding.
-5. Write the new file, read it back, and print the normal report for it.
+5. With `--fill-holes`, fill simple holes (see below).
+6. Write the new file, read it back, and print the normal report for it.
 
-The exit code is 0 when the repaired file passes. Repair does not fill holes, split non-manifold edges
-or move vertices, so `samples/mixed_defects.stl` still fails after repair (its fin stays). Output of
+The exit code is 0 when the repaired file passes. Without `--fill-holes`, repair does not fill holes,
+and it never splits non-manifold edges or moves vertices.
+
+### Hole filling (`--fill-holes [MAX]`)
+
+`MAX` is the largest loop to fill, in edges (default 64, minimum 3).
+
+1. Collect the open edges: edges used by exactly one kept face. Keep the direction in which the face
+   walks each edge.
+2. Chain the open edges into loops: the edge that ends at a vertex continues with the edge that starts
+   there.
+3. Skip a loop when a vertex on it has two outgoing open edges, when the chain does not close, or when
+   it has more than `MAX` edges.
+4. Fill each loop with a fan of triangles around the loop centroid. Each new triangle walks its open
+   edge in the opposite direction, so the winding stays consistent.
+
+The repair report adds `Holes filled: K` (only with the option). The fan is correct for flat or nearly
+flat convex holes; it does not check that the new triangles stay clear of other faces. A fin (an edge
+used by 3 faces) is not touched, because its open edges do not close a loop. Output of
+`stl-inspect --repair samples/cube_hole.stl closed.stl --fill-holes`: the 4-edge hole gets 4 new
+triangles, the result has 14 triangles, is watertight and passes (checked by the CTest tests
+`cli_fill_holes` and `cli_fill_holes_file_passes`).
+
+Repair does not split non-manifold edges or move vertices, so `samples/mixed_defects.stl` still fails
+after repair (its fin stays). Output of
 `stl-inspect --repair samples/mixed_defects.stl demo-out/mixed_fixed.stl` from the same CI step:
 
 ```text
@@ -200,8 +261,10 @@ Wireframe of the `two-cubes` synthetic mesh, written by the CI Linux job
 ## OBJ input
 
 Any command that takes a mesh reads Wavefront OBJ when the file name ends in `.obj` (any case).
-Only `v` and `f` lines are used. Face tokens can be `7`, `7/2`, `7//3` or `7/2/3`, and negative indices
-count back from the last vertex. Polygons with more than 3 corners are split into a triangle fan, so they
+Only `v` and `f` lines are used. All `v` lines are read first, so a face can use a vertex that comes
+later in the file. A line that ends in `\` continues on the next line. Face tokens can be `7`, `7/2`,
+`7//3` or `7/2/3`; an index above the vertex count is an error. Negative indices count back from the
+last vertex before the face line. Polygons with more than 3 corners are split into a triangle fan, so they
 must be convex. `#` starts a comment. `samples/pyramid.obj` is a square pyramid with a quad base that
 uses all of these forms. The format is printed as `(obj)`.
 
@@ -218,6 +281,7 @@ uses all of these forms. The format is printed as `(obj)`.
 | Orientation conflicts | An edge where both faces walk the edge in the same direction, so one of them is flipped. |
 | Inverted faces | Faces are grouped into connected patches and given a flip flag relative to their neighbors. The smaller group in each patch counts as inverted. A watertight, consistent mesh with negative volume is reported as inside out (all faces inverted). |
 | Normal mismatches | The stored facet normal points against the normal from the vertex winding. Zero normals are ignored. |
+| Self-intersections (`--self-intersect`) | Pairs of triangles with no shared vertex where an edge of one crosses the inside of the other. Coplanar touching is not counted. Skipped above the triangle cap. |
 
 ## Synthetic meshes
 
@@ -229,7 +293,8 @@ uses all of these forms. The format is printed as `(obj)`.
 - `two-cubes`: the cube plus a second cube two sizes away along X and Z, so it floats. 2 shells, passes.
 
 `samples/` holds ASCII copies of the first three plus `mixed_defects.stl` (one degenerate triangle,
-one duplicate, one fin that makes a non-manifold edge and 2 open edges) and `pyramid.obj`.
+one duplicate, one fin that makes a non-manifold edge and 2 open edges), `pyramid.obj` and
+`overlap_cubes.obj` (two clean cubes that cross each other).
 
 ## Design notes
 
@@ -247,12 +312,14 @@ one duplicate, one fin that makes a non-manifold edge and 2 open edges) and `pyr
 
 - The code is compiled and tested only in GitHub Actions (`.github/workflows/ci.yml`, Linux GCC and
   Windows MSVC). Other compilers and platforms are not tested.
-- No self-intersection check, no hole filling, no unit detection (`--units` is a stated conversion).
-- Mass properties count every triangle, including degenerate and duplicate ones. Repair first for a clean value.
+- No unit detection (`--units` is a stated conversion).
+- The self-intersection check is O(n^2) and is skipped above its triangle cap. It does not count
+  coplanar overlap.
+- Hole filling uses a centroid fan: it suits flat or nearly flat convex holes, and it skips loops that
+  touch themselves or are not closed.
 - Overhang ignores support from other parts of the mesh: a downward face directly above another
   surface still counts.
-- OBJ: no materials, groups, curves or line continuation (`\`). Vertices must come before the faces that
-  use them.
+- OBJ: no materials, groups or curves.
 - The weld grid can split two points that are closer than the tolerance but fall on either side of a
   grid line. Coordinates divided by the tolerance must fit in a 64-bit integer.
 - The inverted-face count is a majority vote per patch. On a mesh where half the faces are flipped,
