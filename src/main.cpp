@@ -12,9 +12,10 @@ namespace {
 
 const char* kUsage =
     "usage:\n"
-    "  stl-inspect [--json] [--weld TOL] [--props] [--overhang DEG] [--build-volume XxYxZ] FILE...\n"
+    "  stl-inspect [--json] [--weld TOL] [--props [--props-clean]] [--overhang DEG] [--build-volume XxYxZ]\n"
+    "              [--self-intersect [N]] FILE...\n"
     "                                                 check mesh files\n"
-    "  stl-inspect --repair IN OUT.stl [--ascii] [--weld TOL]\n"
+    "  stl-inspect --repair IN OUT.stl [--ascii] [--weld TOL] [--fill-holes [MAX]]\n"
     "                                                 remove bad faces, fix winding, write a new file\n"
     "  stl-inspect --convert IN OUT.stl [--ascii] [--scale F | --units FROM:TO]\n"
     "                                                 write binary (default) or ASCII STL\n"
@@ -59,6 +60,18 @@ bool to_box(const std::string& s, stli::Vec3& out) {
     return true;
 }
 
+// "64" -> 64. Digits only, at most 9 of them, so the value cannot overflow.
+bool to_count(const std::string& s, std::size_t& out) {
+    if (s.empty() || s.size() > 9) return false;
+    std::size_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + static_cast<std::size_t>(c - '0');
+    }
+    out = v;
+    return true;
+}
+
 // Options for --repair, --convert and --svg.
 struct Opts {
     std::vector<std::string> pos;
@@ -66,6 +79,8 @@ struct Opts {
     double weld = 1e-6;
     double scale = 1.0;
     bool scale_set = false;
+    bool fill = false;
+    std::size_t fill_max = 64;
 };
 
 // Parse args after the mode flag. allowed lists the options this mode takes, each with spaces around it.
@@ -106,6 +121,16 @@ bool parse_opts(const std::vector<std::string>& args, const std::string& allowed
                 return false;
             }
             ++i;
+        } else if (a == "--fill-holes") {
+            o.fill = true;
+            // The optional MAX is the next argument when it is all digits.
+            if (has_value && to_count(args[i + 1], o.fill_max)) {
+                if (o.fill_max < 3) {
+                    err = "--fill-holes MAX must be 3 or more";
+                    return false;
+                }
+                ++i;
+            }
         }
     }
     return true;
@@ -144,6 +169,8 @@ int run_repair(const Opts& o) {
     if (!stli::read_mesh(in, mesh, err)) return file_error(in, err);
     stli::RepairStats st;
     stli::Mesh fixed = stli::repair(mesh, o.weld, st);
+    std::size_t filled = 0;
+    if (o.fill) fixed = stli::fill_holes(fixed, o.weld, o.fill_max, filled);
     if (!stli::write_stl(out, fixed, o.ascii, err)) return file_error(out, err);
     if (!stli::read_stl(out, back, err)) return file_error(out, err);
     stli::Report r = stli::analyze(back, o.weld);
@@ -151,8 +178,9 @@ int run_repair(const Opts& o) {
               << "  Removed degenerate:    " << st.removed_degenerate << "\n"
               << "  Removed duplicate:     " << st.removed_duplicate << "\n"
               << "  Flipped faces:         " << st.flipped << "\n"
-              << "  Normals rewritten:     " << st.normals_rewritten << "\n\n"
-              << stli::format_text(r, out, back.format);
+              << "  Normals rewritten:     " << st.normals_rewritten << "\n";
+    if (o.fill) std::cout << "  Holes filled:          " << filled << "\n";
+    std::cout << "\n" << stli::format_text(r, out, back.format);
     return r.pass() ? 0 : 1;
 }
 
@@ -225,7 +253,7 @@ int main(int argc, char** argv) {
     }
 
     if (args[0] == "--repair" || args[0] == "--convert" || args[0] == "--svg") {
-        const std::string allowed = args[0] == "--repair"    ? " --ascii --weld "
+        const std::string allowed = args[0] == "--repair"    ? " --ascii --weld --fill-holes "
                                     : args[0] == "--convert" ? " --ascii --scale --units "
                                                              : " --weld ";
         Opts o;
@@ -262,6 +290,9 @@ int main(int argc, char** argv) {
     double overhang_deg = 45.0;
     bool want_build = false;
     stli::Vec3 build{};
+    bool want_self = false;
+    std::size_t self_cap = 5000;
+    bool props_clean = false;
     double tol = 1e-6;
     std::vector<std::string> files;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -270,6 +301,15 @@ int main(int argc, char** argv) {
             json = true;
         } else if (args[i] == "--props") {
             props = true;
+        } else if (args[i] == "--props-clean") {
+            props_clean = true;
+        } else if (args[i] == "--self-intersect") {
+            want_self = true;
+            // The optional N is the next argument when it is all digits.
+            if (has_value && to_count(args[i + 1], self_cap)) {
+                if (self_cap == 0) return usage_error("--self-intersect N must be 1 or more");
+                ++i;
+            }
         } else if (args[i] == "--weld") {
             if (!has_value || !to_double(args[i + 1], tol) || !(tol > 0.0))
                 return usage_error("--weld needs a positive number");
@@ -290,6 +330,7 @@ int main(int argc, char** argv) {
             files.push_back(args[i]);
         }
     }
+    if (props_clean && !props) return usage_error("--props-clean needs --props");
     if (files.empty()) return usage_error("no input files");
 
     bool read_error = false;
@@ -309,14 +350,19 @@ int main(int argc, char** argv) {
                 std::cerr << "error: " << f << ": " << err << "\n";
             continue;
         }
+        if (props_clean) mesh = stli::drop_bad_faces(mesh, tol);  // report and properties use the clean mesh
         stli::Report r = stli::analyze(mesh, tol);
         stli::Props pr;
-        if (props) pr = stli::properties(mesh, r);
+        if (props) {
+            pr = stli::properties(mesh, r);
+            pr.clean = props_clean;
+        }
         stli::Printability pt;
         if (want_overhang) stli::overhang(mesh, overhang_deg, pt);
         if (want_build) stli::build_fit(r, build, pt);
+        if (want_self) stli::self_intersect(mesh, tol, self_cap, pt);
         const stli::Props* pp = props ? &pr : nullptr;
-        const stli::Printability* ptp = (want_overhang || want_build) ? &pt : nullptr;
+        const stli::Printability* ptp = (want_overhang || want_build || want_self) ? &pt : nullptr;
         if (!r.pass() || stli::extra_defect(ptp)) defects = true;
         if (json)
             std::cout << "  " << stli::format_json(r, f, mesh.format, pp, ptp) << sep;

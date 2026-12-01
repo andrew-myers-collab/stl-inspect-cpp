@@ -86,3 +86,33 @@ set_tests_properties(cli_repair_rejects_scale PROPERTIES WILL_FAIL TRUE)
 # SVG wireframe.
 add_test(NAME cli_svg COMMAND stl-inspect --svg ${SMP}/pyramid.obj ${OUT}/pyramid.svg)
 set_tests_properties(cli_svg PROPERTIES PASS_REGULAR_EXPRESSION "wrote .*pyramid.svg \\(svg, front/top/right views, 6 triangles\\)")
+
+# Round 1: self-intersection check.
+add_test(NAME cli_self_intersect_cube COMMAND stl-inspect --self-intersect 5000 ${SMP}/cube.stl)
+add_test(NAME cli_self_intersect_cube_text COMMAND stl-inspect --self-intersect ${SMP}/cube.stl)
+set_tests_properties(cli_self_intersect_cube_text PROPERTIES PASS_REGULAR_EXPRESSION "Self-intersections: +0[\r\n]")
+add_test(NAME cli_self_intersect_overlap COMMAND stl-inspect --self-intersect ${SMP}/overlap_cubes.obj)
+set_tests_properties(cli_self_intersect_overlap PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli_self_intersect_overlap_text COMMAND stl-inspect --self-intersect ${SMP}/overlap_cubes.obj)
+set_tests_properties(cli_self_intersect_overlap_text PROPERTIES PASS_REGULAR_EXPRESSION "FAIL \\(self-intersections\\)")
+add_test(NAME cli_self_intersect_json COMMAND stl-inspect --json --self-intersect ${SMP}/overlap_cubes.obj)
+set_tests_properties(cli_self_intersect_json PROPERTIES PASS_REGULAR_EXPRESSION "\"self_intersections\": [1-9][0-9]*, ")
+add_test(NAME cli_self_intersect_cap COMMAND stl-inspect --self-intersect 5 ${SMP}/overlap_cubes.obj)
+add_test(NAME cli_self_intersect_cap_text COMMAND stl-inspect --self-intersect 5 ${SMP}/overlap_cubes.obj)
+set_tests_properties(cli_self_intersect_cap_text PROPERTIES PASS_REGULAR_EXPRESSION "Self-intersections: +skipped \\(5 triangles cap\\)")
+
+# Round 1: hole filling in repair.
+add_test(NAME cli_fill_holes COMMAND stl-inspect --repair ${SMP}/cube_hole.stl ${OUT}/hole_filled.stl --fill-holes)
+set_tests_properties(cli_fill_holes PROPERTIES FIXTURES_SETUP hole_filled PASS_REGULAR_EXPRESSION "Holes filled: +1[\r\n]")
+add_test(NAME cli_fill_holes_file_passes COMMAND stl-inspect ${OUT}/hole_filled.stl)
+set_tests_properties(cli_fill_holes_file_passes PROPERTIES FIXTURES_REQUIRED hole_filled)
+add_test(NAME cli_fill_holes_max_skips COMMAND stl-inspect --repair ${SMP}/cube_hole.stl ${OUT}/hole_max3.stl --fill-holes 3)
+set_tests_properties(cli_fill_holes_max_skips PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli_fill_holes_bad_max COMMAND stl-inspect --repair ${SMP}/cube_hole.stl ${OUT}/hole_bad.stl --fill-holes 2)
+set_tests_properties(cli_fill_holes_bad_max PROPERTIES WILL_FAIL TRUE)
+
+# Round 1: mass properties on the clean mesh.
+add_test(NAME cli_props_clean_json COMMAND stl-inspect --json --props --props-clean ${SMP}/mixed_defects.stl)
+set_tests_properties(cli_props_clean_json PROPERTIES PASS_REGULAR_EXPRESSION "\"props_clean\": true, ")
+add_test(NAME cli_props_clean_needs_props COMMAND stl-inspect --props-clean ${SMP}/cube.stl)
+set_tests_properties(cli_props_clean_needs_props PROPERTIES WILL_FAIL TRUE)
