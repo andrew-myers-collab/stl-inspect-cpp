@@ -368,11 +368,18 @@ static std::string join(const std::vector<std::string>& v, const std::string& se
     return out;
 }
 
-bool extra_defect(const Printability* print) { return print && print->has_build && !print->fits; }
+static bool too_big(const Printability* print) { return print && print->has_build && !print->fits; }
+
+static bool self_crossing(const Printability* print) {
+    return print && print->has_self_intersect && !print->self_intersect_skipped && print->self_intersections > 0;
+}
+
+bool extra_defect(const Printability* print) { return too_big(print) || self_crossing(print); }
 
 static std::vector<std::string> all_defects(const Report& r, const Printability* print) {
     std::vector<std::string> d = r.defects();
-    if (extra_defect(print)) d.push_back("exceeds build volume");
+    if (too_big(print)) d.push_back("exceeds build volume");
+    if (self_crossing(print)) d.push_back("self-intersections");
     return d;
 }
 
@@ -410,6 +417,7 @@ std::string format_text(const Report& r, const std::string& name, const std::str
         o << "  Shells:                " << props->shells << "\n"
           << "  Center of mass:        " << vec(props->center_of_mass, " ") << " (" << props->com_basis << ")\n"
           << "  Principal dims:        " << vec(props->principal_dims, " x ") << "\n";
+        if (props->clean) o << "  Props clean:           yes\n";
     }
     if (print && print->has_overhang) {
         o << "  Overhang area:         " << num(print->overhang_area) << " (" << print->overhang_faces
@@ -418,6 +426,12 @@ std::string format_text(const Report& r, const std::string& name, const std::str
     if (print && print->has_build) {
         o << "  Build volume:          " << vec(print->build, " x ") << ": "
           << (print->fits ? "fits" : print->fits_rotated ? "fits only when rotated" : "does not fit") << "\n";
+    }
+    if (print && print->has_self_intersect) {
+        o << "  Self-intersections:    ";
+        if (print->self_intersect_skipped) o << "skipped (" << print->self_intersect_cap << " triangles cap)";
+        else o << print->self_intersections;
+        o << "\n";
     }
     std::vector<std::string> d = all_defects(r, print);
     o << "  Result:                " << (d.empty() ? std::string("PASS") : "FAIL (" + join(d, ", ") + ")") << "\n";
@@ -454,6 +468,7 @@ std::string format_json(const Report& r, const std::string& name, const std::str
           << "\"center_of_mass\": " << jv(props->center_of_mass) << ", "
           << "\"center_of_mass_basis\": \"" << json_escape(props->com_basis) << "\", "
           << "\"principal_dims\": " << jv(props->principal_dims) << ", ";
+        if (props->clean) o << "\"props_clean\": true, ";
     }
     if (print && print->has_overhang) {
         o << "\"overhang_deg\": " << jnum(print->overhang_deg) << ", "
@@ -464,6 +479,12 @@ std::string format_json(const Report& r, const std::string& name, const std::str
         o << "\"build_volume\": " << jv(print->build) << ", "
           << "\"fits_build_volume\": " << tf(print->fits) << ", "
           << "\"fits_build_volume_rotated\": " << tf(print->fits_rotated) << ", ";
+    }
+    if (print && print->has_self_intersect) {
+        o << "\"self_intersections\": ";
+        if (print->self_intersect_skipped) o << "null";  // the cap was reached
+        else o << print->self_intersections;
+        o << ", ";
     }
     o << "\"pass\": " << tf(d.empty()) << ", "
       << "\"defects\": [" << join(d, ", ") << "]}";

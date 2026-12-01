@@ -45,6 +45,9 @@ jobs:
           $X --convert samples/pyramid.obj demo-out/pyramid_in.stl --units mm:in
           $X --svg samples/pyramid.obj demo-out/pyramid.svg
           head -c 400 demo-out/pyramid.svg
+          $X --self-intersect samples/overlap_cubes.obj || [ $? -eq 1 ]
+          $X --repair samples/cube_hole.stl demo-out/hole_filled.stl --fill-holes
+          $X --props --props-clean samples/mixed_defects.stl || [ $? -eq 1 ]
 
       # README image: the wireframe of one synthetic mesh, from the Linux job only.
       - name: Wireframe sample

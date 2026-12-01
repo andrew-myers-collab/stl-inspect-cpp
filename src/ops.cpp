@@ -49,59 +49,92 @@ double tet_volume(const Triangle& t) { return dot(t.v[0], cross(t.v[1], t.v[2]))
 // ---------- OBJ reader ----------
 
 // Read the vertex part of a face token ("7", "7/2", "7//3", "-1/2/3") as a 0-based index.
-static bool obj_index(const std::string& tok, std::size_t nverts, std::size_t& out) {
+// nverts is the total vertex count; nbefore is the count of vertices read before the face line.
+static bool obj_index(const std::string& tok, std::size_t nverts, std::size_t nbefore, std::size_t& out) {
     std::string head = tok.substr(0, tok.find('/'));
     if (head.empty()) return false;
     char* end = nullptr;
     long long i = std::strtoll(head.c_str(), &end, 10);
     if (*end != '\0' || i == 0) return false;
     long long n = static_cast<long long>(nverts);
-    long long idx = i > 0 ? i - 1 : n + i;  // a negative index counts back from the last vertex
+    // A negative index counts back from the last vertex before the face line.
+    long long idx = i > 0 ? i - 1 : static_cast<long long>(nbefore) + i;
     if (idx < 0 || idx >= n) return false;
     out = static_cast<std::size_t>(idx);
     return true;
 }
 
+namespace {
+struct ObjFace {
+    std::size_t line;    // first physical line of the face
+    std::size_t before;  // vertices read before this face line
+    std::vector<std::string> toks;
+};
+
+void strip_cr(std::string& s) {
+    if (!s.empty() && s.back() == '\r') s.pop_back();
+}
+}  // namespace
+
 bool parse_obj(const std::string& data, Mesh& mesh, std::string& err) {
     mesh.tris.clear();
     std::vector<Vec3> verts;
+    std::vector<ObjFace> faces;
     std::istringstream in(data);
-    std::string line;
+    std::string line, part;
     std::size_t lineno = 0;
+    // Pass 1: read all "v" lines and keep the "f" lines for pass 2.
     while (std::getline(in, line)) {
-        ++lineno;
+        std::size_t first = ++lineno;
+        strip_cr(line);
+        while (!line.empty() && line.back() == '\\') {  // a trailing "\" joins the next line
+            line.pop_back();
+            if (!std::getline(in, part)) break;
+            ++lineno;
+            strip_cr(part);
+            line += ' ';
+            line += part;
+        }
         std::size_t hash = line.find('#');
         if (hash != std::string::npos) line.erase(hash);
         std::istringstream ls(line);
         std::string key;
         if (!(ls >> key)) continue;
-        std::string where = "line " + std::to_string(lineno);
         if (key == "v") {
             Vec3 p{};
             if (!(ls >> p[0] >> p[1] >> p[2]) || !finite_vec(p)) {
-                err = where + ": bad 'v' line";
+                err = "line " + std::to_string(first) + ": bad 'v' line";
                 return false;
             }
             verts.push_back(p);
         } else if (key == "f") {
-            std::vector<std::size_t> idx;
+            ObjFace face;
+            face.line = first;
+            face.before = verts.size();
             std::string tok;
-            while (ls >> tok) {
-                std::size_t i = 0;
-                if (!obj_index(tok, verts.size(), i)) {
-                    err = where + ": bad face index '" + tok + "'";
-                    return false;
-                }
-                idx.push_back(i);
-            }
-            if (idx.size() < 3) {
-                err = where + ": face needs 3 or more vertices";
-                return false;
-            }
-            for (std::size_t k = 1; k + 1 < idx.size(); ++k)
-                mesh.tris.push_back(make_triangle(verts[idx[0]], verts[idx[k]], verts[idx[k + 1]]));
+            while (ls >> tok) face.toks.push_back(tok);
+            faces.push_back(face);
         }
         // vt, vn, o, g, s, usemtl, mtllib and other lines need no action.
+    }
+    // Pass 2: resolve the face indices against all vertices.
+    for (const ObjFace& face : faces) {
+        std::string where = "line " + std::to_string(face.line);
+        std::vector<std::size_t> idx;
+        for (const std::string& tok : face.toks) {
+            std::size_t i = 0;
+            if (!obj_index(tok, verts.size(), face.before, i)) {
+                err = where + ": bad face index '" + tok + "'";
+                return false;
+            }
+            idx.push_back(i);
+        }
+        if (idx.size() < 3) {
+            err = where + ": face needs 3 or more vertices";
+            return false;
+        }
+        for (std::size_t k = 1; k + 1 < idx.size(); ++k)
+            mesh.tris.push_back(make_triangle(verts[idx[0]], verts[idx[k]], verts[idx[k + 1]]));
     }
     mesh.format = "obj";
     return true;
@@ -276,6 +309,89 @@ void build_fit(const Report& r, const Vec3& build, Printability& p) {
     p.fits_rotated = s[0] <= b[0] && s[1] <= b[1] && s[2] <= b[2];
 }
 
+// ---------- self-intersection ----------
+
+namespace {
+
+// Segment p -> q against triangle (a, b, c), Moller-Trumbore. True only when the segment crosses the
+// inside of the triangle: 0 < t < 1 and strict barycentric bounds. eps is relative to the edge lengths.
+bool segment_crosses(const Vec3& p, const Vec3& q, const Vec3& a, const Vec3& b, const Vec3& c) {
+    const double eps = 1e-9;
+    Vec3 d = sub(q, p);
+    Vec3 e1 = sub(b, a);
+    Vec3 e2 = sub(c, a);
+    Vec3 h = cross(d, e2);
+    double det = dot(e1, h);
+    double scale = std::sqrt(dot(d, d) * dot(e1, e1) * dot(e2, e2));
+    if (std::fabs(det) <= eps * scale) return false;  // parallel or coplanar: not counted
+    double inv = 1.0 / det;
+    Vec3 s = sub(p, a);
+    double u = inv * dot(s, h);
+    if (u <= eps || u >= 1.0 - eps) return false;
+    Vec3 qv = cross(s, e1);
+    double v = inv * dot(d, qv);
+    if (v <= eps || u + v >= 1.0 - eps) return false;
+    double t = inv * dot(e2, qv);
+    return t > eps && t < 1.0 - eps;
+}
+
+// True when an edge of triangle x crosses the inside of triangle y.
+bool edge_crosses(const Triangle& x, const Triangle& y) {
+    for (int k = 0; k < 3; ++k)
+        if (segment_crosses(x.v[k], x.v[(k + 1) % 3], y.v[0], y.v[1], y.v[2])) return true;
+    return false;
+}
+
+}  // namespace
+
+std::size_t count_self_intersections(const Mesh& mesh, double weld_tol, std::size_t max_tris, bool& skipped) {
+    skipped = mesh.tris.size() > max_tris;
+    if (skipped) return 0;
+    Welder weld(weld_tol);
+    std::vector<std::size_t> keep;                // index into mesh.tris
+    std::vector<std::array<std::size_t, 3>> ids;  // welded vertex ids
+    std::vector<Vec3> lo, hi;                     // bounding box of each kept triangle
+    for (std::size_t i = 0; i < mesh.tris.size(); ++i) {
+        const Triangle& t = mesh.tris[i];
+        std::array<std::size_t, 3> f{weld(t.v[0]), weld(t.v[1]), weld(t.v[2])};
+        if (degenerate(t, f)) continue;
+        Vec3 l = t.v[0], u = t.v[0];
+        for (const Vec3& p : t.v)
+            for (int k = 0; k < 3; ++k) {
+                l[k] = std::min(l[k], p[k]);
+                u[k] = std::max(u[k], p[k]);
+            }
+        keep.push_back(i);
+        ids.push_back(f);
+        lo.push_back(l);
+        hi.push_back(u);
+    }
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < keep.size(); ++i) {
+        for (std::size_t j = i + 1; j < keep.size(); ++j) {
+            bool apart = false;
+            for (int k = 0; k < 3; ++k)
+                if (hi[i][k] < lo[j][k] || hi[j][k] < lo[i][k]) apart = true;
+            if (apart) continue;
+            bool shared = false;
+            for (int m = 0; m < 3; ++m)
+                for (int n = 0; n < 3; ++n)
+                    if (ids[i][m] == ids[j][n]) shared = true;
+            if (shared) continue;
+            const Triangle& x = mesh.tris[keep[i]];
+            const Triangle& y = mesh.tris[keep[j]];
+            if (edge_crosses(x, y) || edge_crosses(y, x)) ++count;  // count the pair once
+        }
+    }
+    return count;
+}
+
+void self_intersect(const Mesh& mesh, double weld_tol, std::size_t max_tris, Printability& p) {
+    p.has_self_intersect = true;
+    p.self_intersect_cap = max_tris;
+    p.self_intersections = count_self_intersections(mesh, weld_tol, max_tris, p.self_intersect_skipped);
+}
+
 // ---------- repair ----------
 
 namespace {
@@ -371,6 +487,94 @@ Mesh repair(const Mesh& mesh, double weld_tol, RepairStats& st) {
     Mesh out;
     out.tris = std::move(kept);
     out.format = mesh.format;
+    return out;
+}
+
+// ---------- hole filling ----------
+
+Mesh fill_holes(const Mesh& mesh, double weld_tol, std::size_t max_edges, std::size_t& filled) {
+    filled = 0;
+    Mesh out = mesh;
+    Welder weld(weld_tol);
+    std::vector<Vec3> pos;  // first position of each welded vertex
+    std::set<std::array<std::size_t, 3>> seen;
+    // Undirected edge -> each use as (from, to) in the direction of the kept face.
+    std::map<std::pair<std::size_t, std::size_t>, std::vector<std::pair<std::size_t, std::size_t>>> uses;
+    for (const Triangle& t : mesh.tris) {
+        std::array<std::size_t, 3> f{};
+        for (int j = 0; j < 3; ++j) {
+            f[j] = weld(t.v[j]);
+            if (f[j] == pos.size()) pos.push_back(t.v[j]);
+        }
+        if (degenerate(t, f)) continue;
+        std::array<std::size_t, 3> key = f;
+        std::sort(key.begin(), key.end());
+        if (!seen.insert(key).second) continue;
+        for (int j = 0; j < 3; ++j) {
+            std::size_t a = f[j], b = f[(j + 1) % 3];
+            uses[{std::min(a, b), std::max(a, b)}].push_back({a, b});
+        }
+    }
+
+    // Open edges by start vertex, in the face direction.
+    std::map<std::size_t, std::vector<std::size_t>> next;
+    for (const auto& kv : uses)
+        if (kv.second.size() == 1) next[kv.second[0].first].push_back(kv.second[0].second);
+
+    std::set<std::pair<std::size_t, std::size_t>> used;  // open edges already walked
+    for (const auto& kv : next) {
+        const std::size_t start = kv.first;
+        for (std::size_t first_to : kv.second) {
+            if (!used.insert({start, first_to}).second) continue;
+            std::vector<std::size_t> loop{start};
+            bool ok = kv.second.size() == 1;
+            std::size_t cur = first_to;
+            while (ok && cur != start) {
+                auto it = next.find(cur);
+                if (it == next.end() || it->second.size() != 1) {
+                    ok = false;  // the chain stops, or the vertex has two outgoing open edges
+                    break;
+                }
+                std::size_t to = it->second[0];
+                if (!used.insert({cur, to}).second) {
+                    ok = false;  // the chain runs into an edge walked before
+                    break;
+                }
+                loop.push_back(cur);
+                cur = to;
+            }
+            if (!ok || loop.size() < 3 || loop.size() > max_edges) continue;
+
+            Vec3 c{0.0, 0.0, 0.0};
+            for (std::size_t id : loop)
+                for (int ax = 0; ax < 3; ++ax) c[ax] += pos[id][ax];
+            const double n = static_cast<double>(loop.size());
+            for (int ax = 0; ax < 3; ++ax) c[ax] /= n;
+            // The face walks loop[k] -> loop[k + 1]; the new triangle walks it back.
+            for (std::size_t k = 0; k < loop.size(); ++k) {
+                const Vec3& a = pos[loop[k]];
+                const Vec3& b = pos[loop[(k + 1) % loop.size()]];
+                out.tris.push_back(make_triangle(b, a, c));
+            }
+            ++filled;
+        }
+    }
+    return out;
+}
+
+Mesh drop_bad_faces(const Mesh& mesh, double weld_tol) {
+    Welder weld(weld_tol);
+    std::set<std::array<std::size_t, 3>> seen;
+    Mesh out;
+    out.format = mesh.format;
+    for (const Triangle& t : mesh.tris) {
+        std::array<std::size_t, 3> f{weld(t.v[0]), weld(t.v[1]), weld(t.v[2])};
+        if (degenerate(t, f)) continue;
+        std::array<std::size_t, 3> key = f;
+        std::sort(key.begin(), key.end());
+        if (!seen.insert(key).second) continue;  // keep only the first copy, as analyze() does
+        out.tris.push_back(t);
+    }
     return out;
 }
 

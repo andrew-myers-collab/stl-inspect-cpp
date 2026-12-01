@@ -78,6 +78,8 @@ bool make_named(const std::string& kind, double size, Mesh& mesh);
 // ---------- features in ops.cpp ----------
 
 // Wavefront OBJ: "v" and "f" lines only. Polygons are split into a triangle fan.
+// All "v" lines are read first, so a face can use a vertex defined after it. A trailing "\" joins
+// the next line. A negative index counts back from the last vertex before the face line.
 bool parse_obj(const std::string& data, Mesh& mesh, std::string& err);
 // Read OBJ when the path ends in ".obj" (any case), else STL.
 bool read_mesh(const std::string& path, Mesh& mesh, std::string& err);
@@ -90,6 +92,7 @@ struct Props {
     std::string com_basis = "none";       // "volume", "surface" or "none"
     Vec3 principal_dims{};                // box size along the principal axes, largest first
     std::array<Vec3, 3> principal_axes{};  // unit axis for each entry of principal_dims
+    bool clean = false;                   // set by --props-clean: computed on drop_bad_faces()
 };
 Props properties(const Mesh& mesh, const Report& r);
 
@@ -104,16 +107,28 @@ struct Printability {
     Vec3 build{};
     bool fits = false;          // fits with the mesh as placed
     bool fits_rotated = false;  // fits after the axes are swapped in 90 degree steps
+    bool has_self_intersect = false;
+    bool self_intersect_skipped = false;  // the mesh has more triangles than the cap
+    std::size_t self_intersect_cap = 0;
+    std::size_t self_intersections = 0;
 };
 void overhang(const Mesh& mesh, double max_angle_deg, Printability& p);
 void build_fit(const Report& r, const Vec3& build, Printability& p);
+
+// Self-intersection: count the pairs of triangles (i < j) with overlapping bounding boxes and no shared
+// welded vertex where an edge of one crosses the inside of the other (Moller-Trumbore, strict).
+// Degenerate triangles are left out. Coplanar touching is not counted. When the mesh has more than
+// max_tris triangles, skipped is set and the result is 0.
+std::size_t count_self_intersections(const Mesh& mesh, double weld_tol, std::size_t max_tris, bool& skipped);
+void self_intersect(const Mesh& mesh, double weld_tol, std::size_t max_tris, Printability& p);
 
 // Report output with optional extra blocks. Null pointers give the same text as format_text/format_json.
 std::string format_text(const Report& r, const std::string& name, const std::string& format, const Props* props,
                         const Printability* print);
 std::string format_json(const Report& r, const std::string& name, const std::string& format, const Props* props,
                         const Printability* print);
-bool extra_defect(const Printability* print);  // true when the mesh does not fit the build volume
+// True when the mesh does not fit the build volume, or has self-intersections (when checked).
+bool extra_defect(const Printability* print);
 
 // Repair: drop degenerate and duplicate faces (same rules as analyze), make the winding consistent
 // in each patch of faces joined by 2-face edges, turn closed patches outward, and rewrite all normals.
@@ -124,6 +139,15 @@ struct RepairStats {
     std::size_t normals_rewritten = 0;  // stored normals that changed
 };
 Mesh repair(const Mesh& mesh, double weld_tol, RepairStats& stats);
+
+// Fill simple holes. Open edges (used by one kept face) are chained into loops in the face direction.
+// A loop is skipped when a vertex has two outgoing open edges, the chain does not close, or it has more
+// than max_edges edges. Each loop gets a fan around its centroid, wound against the open edges.
+// The input triangles are kept as they are. filled is the number of loops filled.
+Mesh fill_holes(const Mesh& mesh, double weld_tol, std::size_t max_edges, std::size_t& filled);
+
+// Remove degenerate and duplicate faces with the same rules as analyze(). Nothing else changes.
+Mesh drop_bad_faces(const Mesh& mesh, double weld_tol);
 
 // Unit scale factor. Units: mm, cm, m, in, ft.
 bool unit_factor(const std::string& from, const std::string& to, double& factor);

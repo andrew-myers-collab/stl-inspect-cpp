@@ -581,6 +581,203 @@ static void test_obj() {
     CHECK(!stli::read_mesh("this/file/does/not/exist.obj", q, err));
 }
 
+// ---------- round 1: self-intersection, hole filling, clean properties, OBJ reader ----------
+
+static Mesh moved(Mesh m, double dx, double dy, double dz) {
+    for (stli::Triangle& t : m.tris)
+        for (Vec3& p : t.v) p = {p[0] + dx, p[1] + dy, p[2] + dz};
+    return m;
+}
+
+static Mesh joined(Mesh a, const Mesh& b) {
+    a.tris.insert(a.tris.end(), b.tris.begin(), b.tris.end());
+    return a;
+}
+
+// Two closed cubes; the second is moved by (4, 3, 5), so the shells cross.
+static Mesh overlapping_cubes() { return joined(stli::make_cube(10.0), moved(stli::make_cube(10.0), 4.0, 3.0, 5.0)); }
+
+static void test_self_intersections() {
+    bool skipped = true;
+    CHECK(stli::count_self_intersections(stli::make_cube(10.0), 1e-6, 5000, skipped) == 0);
+    CHECK(!skipped);
+    CHECK(stli::count_self_intersections(stli::make_two_cubes(10.0), 1e-6, 5000, skipped) == 0);
+
+    Mesh ov = overlapping_cubes();
+    CHECK(stli::analyze(ov).pass());  // each cube is clean on its own
+    CHECK(stli::count_self_intersections(ov, 1e-6, 5000, skipped) >= 1);
+    CHECK(!skipped);
+
+    // Cap: more than max_tris triangles skips the check; exactly max_tris does not.
+    CHECK(stli::count_self_intersections(ov, 1e-6, 23, skipped) == 0);
+    CHECK(skipped);
+    CHECK(stli::count_self_intersections(ov, 1e-6, 24, skipped) >= 1);
+    CHECK(!skipped);
+
+    // Coplanar touching is not counted: the second cube touches the x = 10 face and shares the z = 0 plane.
+    Mesh touch = joined(stli::make_cube(10.0), moved(stli::make_cube(10.0), 10.0, 3.0, 0.0));
+    CHECK(stli::count_self_intersections(touch, 1e-6, 5000, skipped) == 0);
+
+    // Duplicate faces share all vertices, and degenerate faces are left out.
+    Mesh dup = stli::make_cube(10.0);
+    dup.tris.push_back(dup.tris[0]);
+    dup.tris.push_back(stli::make_triangle({2, 2, -5}, {2, 2, 5}, {2, 2, 15}));  // collinear, crosses the bottom
+    CHECK(stli::count_self_intersections(dup, 1e-6, 5000, skipped) == 0);
+
+    // The OBJ sample has the same two cubes.
+    Mesh obj = read_or_empty("overlap_cubes.obj");
+    CHECK(obj.tris.size() == 24 && stli::analyze(obj).pass());
+    CHECK(stli::count_self_intersections(obj, 1e-6, 5000, skipped) >= 1);
+}
+
+static void test_self_intersect_output() {
+    Mesh ov = overlapping_cubes();
+    Report r = stli::analyze(ov);
+    stli::Printability p;
+    stli::self_intersect(ov, 1e-6, 5000, p);
+    CHECK(p.has_self_intersect && !p.self_intersect_skipped && p.self_intersections >= 1);
+    CHECK(stli::extra_defect(&p));
+    const std::string k = std::to_string(p.self_intersections);
+    std::string t = stli::format_text(r, "ov.stl", "memory", nullptr, &p);
+    CHECK(t.find("  Self-intersections:    " + k + "\n") != std::string::npos);
+    CHECK(t.find("Result:                FAIL (self-intersections)") != std::string::npos);
+    std::string j = stli::format_json(r, "ov.stl", "memory", nullptr, &p);
+    CHECK(j.find("\"self_intersections\": " + k + ", ") != std::string::npos);
+    CHECK(j.find("\"defects\": [\"self-intersections\"]") != std::string::npos);
+
+    stli::Printability q;
+    stli::self_intersect(ov, 1e-6, 10, q);
+    CHECK(q.self_intersect_skipped && q.self_intersections == 0);
+    CHECK(!stli::extra_defect(&q));
+    t = stli::format_text(r, "ov.stl", "memory", nullptr, &q);
+    CHECK(t.find("  Self-intersections:    skipped (10 triangles cap)\n") != std::string::npos);
+    CHECK(t.find("Result:                PASS") != std::string::npos);
+    CHECK(stli::format_json(r, "ov.stl", "memory", nullptr, &q).find("\"self_intersections\": null, ") !=
+          std::string::npos);
+
+    // Without the check, no line and no key.
+    stli::Printability none;
+    stli::build_fit(r, {100.0, 100.0, 100.0}, none);
+    CHECK(stli::format_text(r, "ov.stl", "memory", nullptr, &none).find("Self-intersections") == std::string::npos);
+    CHECK(stli::format_json(r, "ov.stl", "memory", nullptr, &none).find("self_intersections") == std::string::npos);
+}
+
+static void test_fill_holes() {
+    std::size_t filled = 99;
+    Mesh m = stli::fill_holes(stli::make_cube_with_hole(10.0), 1e-6, 64, filled);
+    CHECK(filled == 1);
+    CHECK(m.tris.size() == 14);  // the 4-edge loop gets a 4-triangle fan
+    Report r = stli::analyze(m);
+    CHECK(r.watertight && r.pass());
+    CHECK(approx(r.signed_volume, 1000.0));
+
+    // Two separate holes: top and bottom removed.
+    Mesh two = stli::make_cube(10.0);
+    two.tris.erase(two.tris.begin(), two.tris.begin() + 4);
+    CHECK(stli::analyze(two).open_edges == 8);
+    m = stli::fill_holes(two, 1e-6, 64, filled);
+    CHECK(filled == 2 && m.tris.size() == 16);
+    r = stli::analyze(m);
+    CHECK(r.pass() && approx(r.signed_volume, 1000.0));
+
+    // A loop with more than MAX edges is skipped.
+    m = stli::fill_holes(stli::make_cube_with_hole(10.0), 1e-6, 3, filled);
+    CHECK(filled == 0 && m.tris.size() == 10);
+    m = stli::fill_holes(stli::make_cube_with_hole(10.0), 1e-6, 4, filled);
+    CHECK(filled == 1);
+
+    // A fin on a non-manifold edge is not touched: its open edges do not close a loop.
+    Mesh fin = stli::make_cube(10.0);
+    fin.tris.push_back(stli::make_triangle({0, 0, 0}, {10, 0, 0}, {5, -10, 0}));
+    m = stli::fill_holes(fin, 1e-6, 64, filled);
+    CHECK(filled == 0 && m.tris.size() == 13);
+    CHECK(stli::analyze(m).nonmanifold_edges == 1);
+
+    // Repair then fill: zero orientation conflicts, also when a face next to the hole was flipped.
+    Mesh bad = stli::make_cube_with_hole(10.0);
+    bad.tris[0] = stli::make_triangle(bad.tris[0].v[0], bad.tris[0].v[2], bad.tris[0].v[1]);
+    stli::RepairStats st;
+    m = stli::fill_holes(stli::repair(bad, 1e-6, st), 1e-6, 64, filled);
+    r = stli::analyze(m);
+    CHECK(filled == 1 && r.orientation_conflicts == 0 && r.inverted_faces == 0 && r.pass());
+
+    m = stli::fill_holes(stli::repair(read_or_empty("cube_hole.stl"), 1e-6, st), 1e-6, 64, filled);
+    r = stli::analyze(m);
+    CHECK(filled == 1 && r.orientation_conflicts == 0 && r.pass());
+
+    // A closed mesh and an empty mesh do not change.
+    m = stli::fill_holes(stli::make_cube(10.0), 1e-6, 64, filled);
+    CHECK(filled == 0 && m.tris.size() == 12);
+    m = stli::fill_holes(Mesh{}, 1e-6, 64, filled);
+    CHECK(filled == 0 && m.tris.empty());
+}
+
+static void test_props_clean() {
+    Mesh mixed = read_or_empty("mixed_defects.stl");
+    Report r0 = stli::analyze(mixed);
+    stli::Props p0 = stli::properties(mixed, r0);
+    Mesh clean = stli::drop_bad_faces(mixed, 1e-6);
+    CHECK(clean.tris.size() == 13 && clean.format == "ascii");
+    Report r1 = stli::analyze(clean);
+    stli::Props p1 = stli::properties(clean, r1);
+    CHECK(r1.degenerate == 0 && r1.duplicate == 0 && r1.nonmanifold_edges == 1);
+    CHECK(approx(r0.surface_area, 700.0) && approx(r1.surface_area, 650.0));
+    // All dropped faces lie in z = 0, so the signed volume stays 1000. The surface center moves.
+    CHECK(approx(r0.signed_volume, 1000.0) && approx(r1.signed_volume, 1000.0));
+    CHECK(p0.com_basis == "surface" && p1.com_basis == "surface");
+    CHECK(approx(p0.center_of_mass[2], 3000.0 / 700.0));
+    CHECK(approx(p1.center_of_mass[2], 3000.0 / 650.0));
+
+    // A clean cube gives the same values.
+    Mesh cube = stli::make_cube(10.0);
+    Mesh cc = stli::drop_bad_faces(cube, 1e-6);
+    CHECK(cc.tris.size() == 12);
+    stli::Props a = stli::properties(cube, stli::analyze(cube));
+    stli::Props b = stli::properties(cc, stli::analyze(cc));
+    CHECK(a.com_basis == b.com_basis && approx(a.center_of_mass[0], b.center_of_mass[0]) &&
+          approx(a.center_of_mass[2], b.center_of_mass[2]) && approx(a.principal_dims[0], b.principal_dims[0]));
+
+    // The text line and JSON key show only when clean is set.
+    CHECK(stli::format_json(r1, "m.stl", "ascii", &p1, nullptr).find("props_clean") == std::string::npos);
+    p1.clean = true;
+    CHECK(stli::format_json(r1, "m.stl", "ascii", &p1, nullptr).find("\"props_clean\": true, ") != std::string::npos);
+    CHECK(stli::format_text(r1, "m.stl", "ascii", &p1, nullptr).find("  Props clean:           yes\n") !=
+          std::string::npos);
+}
+
+static void test_obj_forward_and_continuation() {
+    Mesh q;
+    std::string err;
+    // Vertices after the face that uses them.
+    CHECK(stli::parse_obj("f 1 2 3\nv 0 0 0\nv 1 0 0\nv 0 1 0\n", q, err));
+    CHECK(q.tris.size() == 1 && approx(q.tris[0].normal[2], 1.0));
+
+    // A trailing backslash joins the next line, also with CRLF line ends and on a "v" line.
+    CHECK(stli::parse_obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 \\\n 3 4\n", q, err));
+    CHECK(q.tris.size() == 2);
+    CHECK(stli::parse_obj("v 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\nf 1 \\\r\n2 \\\r\n3\r\n", q, err));
+    CHECK(q.tris.size() == 1);
+    CHECK(stli::parse_obj("v 0 \\\n0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", q, err));
+    CHECK(q.tris.size() == 1);
+
+    // An index above the vertex count is still an error. The line number is the first line of the face.
+    CHECK(!stli::parse_obj("f 1 2 4\nv 0 0 0\nv 1 0 0\nv 0 1 0\n", q, err));
+    CHECK(err.find("line 1") != std::string::npos);
+    CHECK(!stli::parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 \\\n2 9\n", q, err));
+    CHECK(err.find("line 4") != std::string::npos);
+
+    // Negative indices count back from the vertices before the face line, as before.
+    CHECK(stli::parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\nv 5 5 5\n", q, err));
+    CHECK(q.tris.size() == 1 && approx(q.tris[0].v[2][1], 1.0));
+    CHECK(!stli::parse_obj("f -1 -2 -3\nv 0 0 0\nv 1 0 0\nv 0 1 0\n", q, err));
+
+    // The old sample gives the same result.
+    Mesh m = read_or_empty("pyramid.obj");
+    Report r = stli::analyze(m);
+    CHECK(m.tris.size() == 6 && r.unique_vertices == 5 && r.edges == 9);
+    CHECK(r.pass() && approx(r.signed_volume, 200.0));
+}
+
 int main() {
     test_cube();
     test_cube_with_hole();
@@ -615,6 +812,11 @@ int main() {
     test_units_and_convert();
     test_svg();
     test_obj();
+    test_self_intersections();
+    test_self_intersect_output();
+    test_fill_holes();
+    test_props_clean();
+    test_obj_forward_and_continuation();
     std::cout << g_pass << " checks passed, " << g_fail << " failed\n";
     return g_fail == 0 ? 0 : 1;
 }
