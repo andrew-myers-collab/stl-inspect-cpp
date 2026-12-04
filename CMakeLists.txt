@@ -116,3 +116,58 @@ add_test(NAME cli_props_clean_json COMMAND stl-inspect --json --props --props-cl
 set_tests_properties(cli_props_clean_json PROPERTIES PASS_REGULAR_EXPRESSION "\"props_clean\": true, ")
 add_test(NAME cli_props_clean_needs_props COMMAND stl-inspect --props-clean ${SMP}/cube.stl)
 set_tests_properties(cli_props_clean_needs_props PROPERTIES WILL_FAIL TRUE)
+
+# Round 2: exact exit codes. add_exit_test(NAME CODE ARG...) runs stl-inspect with the args through
+# tests/expect_exit.cmake and fails unless the exit code is CODE.
+function(add_exit_test name code)
+  string(REPLACE ";" "|" joined "${ARGN}")
+  add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:stl-inspect>" "-DARGS=${joined}"
+           "-DEXPECT=${code}" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_exit.cmake)
+endfunction()
+
+# Round 2: weld across grid lines. One corner of near_split.stl is 0.009 from the cube corner, across
+# the grid line of a 0.01 weld.
+add_exit_test(cli_weld_near_merges 0 --weld 0.01 --weld-near ${SMP}/near_split.stl)
+add_exit_test(cli_weld_near_off_splits 1 --weld 0.01 ${SMP}/near_split.stl)
+add_test(NAME cli_weld_near_vertices COMMAND stl-inspect --weld 0.01 --weld-near ${SMP}/near_split.stl)
+set_tests_properties(cli_weld_near_vertices PROPERTIES PASS_REGULAR_EXPRESSION "Unique vertices: +8[\r\n]")
+add_exit_test(cli_weld_near_needs_weld 2 --weld-near ${SMP}/cube.stl)
+add_exit_test(cli_weld_near_overflow 2 --weld 0.001 --weld-near ${SMP}/huge_coords.stl)
+add_test(NAME cli_weld_near_overflow_text COMMAND stl-inspect --weld 0.001 --weld-near ${SMP}/huge_coords.stl)
+set_tests_properties(cli_weld_near_overflow_text PROPERTIES PASS_REGULAR_EXPRESSION "coordinates too large for the weld grid")
+
+# Round 2: unit size table.
+add_test(NAME cli_size_table COMMAND stl-inspect --size-table ${SMP}/cube.stl)
+set_tests_properties(cli_size_table PROPERTIES PASS_REGULAR_EXPRESSION "Size if in: +254 x 254 x 254 mm[\r\n]")
+add_exit_test(cli_size_table_exit 0 --size-table ${SMP}/cube.stl)
+add_test(NAME cli_size_table_fits COMMAND stl-inspect --size-table --build-volume 300x300x300 ${SMP}/cube.stl)
+set_tests_properties(cli_size_table_fits PROPERTIES
+  PASS_REGULAR_EXPRESSION "Size if in: +254 x 254 x 254 mm: fits[\r\n]+  Size if ft: +3048 x 3048 x 3048 mm: too big")
+add_exit_test(cli_size_table_fits_exit 0 --size-table --build-volume 300x300x300 ${SMP}/cube.stl)
+add_test(NAME cli_size_table_json COMMAND stl-inspect --json --size-table ${SMP}/cube.stl)
+set_tests_properties(cli_size_table_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"size_table\": \[{\"unit\": \"mm\", \"factor\": 1, \"size_mm\": \[10, 10, 10\]}, ")
+add_exit_test(cli_size_table_no_mesh 2 --size-table)
+
+# Round 2: triangle quality.
+add_test(NAME cli_quality COMMAND stl-inspect --quality ${SMP}/cube.stl)
+set_tests_properties(cli_quality PROPERTIES PASS_REGULAR_EXPRESSION "Min angle: +45 deg[\r\n]")
+add_test(NAME cli_quality_json COMMAND stl-inspect --json --quality ${SMP}/cube.stl)
+set_tests_properties(cli_quality_json PROPERTIES PASS_REGULAR_EXPRESSION "\"quality\": {\"triangles\": 12, ")
+add_test(NAME cli_sliver_deg COMMAND stl-inspect --quality --sliver-deg 50 ${SMP}/cube.stl)
+set_tests_properties(cli_sliver_deg PROPERTIES PASS_REGULAR_EXPRESSION "Sliver triangles: +12 \(min angle below 50 deg\)")
+add_exit_test(cli_sliver_deg_exit 0 --quality --sliver-deg 50 ${SMP}/cube.stl)
+add_exit_test(cli_sliver_deg_needs_quality 2 --sliver-deg 5 ${SMP}/cube.stl)
+
+# Round 2: table output for many files.
+add_test(NAME cli_table COMMAND stl-inspect --table ${SMP}/cube.stl ${SMP}/cube_hole.stl ${SMP}/flipped_face.stl)
+set_tests_properties(cli_table PROPERTIES PASS_REGULAR_EXPRESSION "3 files: 1 pass, 2 fail, 0 unreadable")
+add_test(NAME cli_table_columns COMMAND stl-inspect --table ${SMP}/cube.stl ${SMP}/cube_hole.stl)
+set_tests_properties(cli_table_columns PROPERTIES PASS_REGULAR_EXPRESSION
+  "name +format +triangles +shells +watertight +defects[\r\n]+[^\r\n]*cube.stl +ascii +12 +1 +yes +none[\r\n]+[^\r\n]*cube_hole.stl +ascii +10 +1 +no +open edges")
+add_test(NAME cli_table_missing COMMAND stl-inspect --table ${SMP}/cube.stl ${SMP}/no_such_file.stl)
+set_tests_properties(cli_table_missing PROPERTIES PASS_REGULAR_EXPRESSION "no_such_file.stl +- +- +- +- +error: cannot open file")
+add_exit_test(cli_table_exit_0 0 --table ${SMP}/cube.stl ${SMP}/pyramid.obj)
+add_exit_test(cli_table_exit_1 1 --table ${SMP}/cube.stl ${SMP}/cube_hole.stl)
+add_exit_test(cli_table_exit_2 2 --table ${SMP}/cube_hole.stl ${SMP}/no_such_file.stl)
+add_exit_test(cli_table_rejects_json 2 --table --json ${SMP}/cube.stl)

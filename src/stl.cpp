@@ -215,9 +215,66 @@ struct EdgeUse {
     std::size_t face;
     bool forward;  // true when the face walks the edge from the lower to the higher vertex id
 };
+
+using CellKey = std::array<long long, 3>;
+
+CellKey cell_key(const Vec3& p, double tol) {
+    return CellKey{std::llround(p[0] / tol), std::llround(p[1] / tol), std::llround(p[2] / tol)};
+}
+
+// Put every grid cell into ids in first-use order. Then join two cells that are the same or neighbors
+// (27 cells) when their first points are at most tol apart. Returns cell id -> merged vertex id, numbered
+// in first-use order; count gets the number of merged vertices.
+std::vector<std::size_t> near_merge(const Mesh& mesh, double tol, std::map<CellKey, std::size_t>& ids,
+                                    std::size_t& count) {
+    std::vector<Vec3> pos;  // first point of each cell
+    for (const Triangle& t : mesh.tris)
+        for (const Vec3& p : t.v)
+            if (ids.emplace(cell_key(p, tol), ids.size()).second) pos.push_back(p);
+
+    std::vector<std::size_t> parent(pos.size());
+    for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = i;
+    auto root = [&parent](std::size_t x) {
+        while (parent[x] != x) x = parent[x] = parent[parent[x]];
+        return x;
+    };
+    const double tol_sq = tol * tol;
+    for (const auto& kv : ids) {
+        const std::size_t a = kv.second;
+        for (long long dx = -1; dx <= 1; ++dx)
+            for (long long dy = -1; dy <= 1; ++dy)
+                for (long long dz = -1; dz <= 1; ++dz) {
+                    CellKey k{kv.first[0] + dx, kv.first[1] + dy, kv.first[2] + dz};
+                    auto it = ids.find(k);
+                    if (it == ids.end() || it->second <= a) continue;  // look at each pair once
+                    Vec3 d = sub(pos[a], pos[it->second]);
+                    if (dot(d, d) <= tol_sq) parent[root(it->second)] = root(a);
+                }
+    }
+
+    // Number the roots in first-use order. pos.size() marks a root without a number.
+    std::vector<std::size_t> number(pos.size(), pos.size());
+    std::vector<std::size_t> out(pos.size());
+    count = 0;
+    for (std::size_t i = 0; i < pos.size(); ++i) {
+        std::size_t rt = root(i);
+        if (number[rt] == pos.size()) number[rt] = count++;
+        out[i] = number[rt];
+    }
+    return out;
+}
 }  // namespace
 
-Report analyze(const Mesh& mesh, double weld_tol) {
+bool weld_grid_ok(const Mesh& mesh, double weld_tol) {
+    if (!(weld_tol > 0.0)) weld_tol = 1e-6;
+    for (const Triangle& t : mesh.tris)
+        for (const Vec3& p : t.v)
+            for (int k = 0; k < 3; ++k)
+                if (!(std::fabs(p[k] / weld_tol) < 1e18)) return false;
+    return true;
+}
+
+Report analyze(const Mesh& mesh, double weld_tol, bool weld_near) {
     Report r;
     r.triangles = mesh.tris.size();
     if (mesh.tris.empty()) return r;
@@ -225,12 +282,14 @@ Report analyze(const Mesh& mesh, double weld_tol) {
 
     r.bbox_min = r.bbox_max = mesh.tris[0].v[0];
 
-    // Weld vertices on a grid of size weld_tol.
-    std::map<std::array<long long, 3>, std::size_t> ids;
+    // Weld vertices on a grid of size weld_tol. With weld_near, close points in neighbor cells merge too.
+    std::map<CellKey, std::size_t> ids;
+    std::vector<std::size_t> merged;  // cell id -> merged vertex id (weld_near only)
+    std::size_t merged_count = 0;
+    if (weld_near && weld_grid_ok(mesh, weld_tol)) merged = near_merge(mesh, weld_tol, ids, merged_count);
     auto id_of = [&](const Vec3& p) {
-        std::array<long long, 3> key{std::llround(p[0] / weld_tol), std::llround(p[1] / weld_tol),
-                                     std::llround(p[2] / weld_tol)};
-        return ids.emplace(key, ids.size()).first->second;
+        std::size_t c = ids.emplace(cell_key(p, weld_tol), ids.size()).first->second;
+        return merged.empty() ? c : merged[c];
     };
 
     std::map<std::array<std::size_t, 3>, bool> seen;  // sorted vertex ids of kept faces
@@ -268,7 +327,7 @@ Report analyze(const Mesh& mesh, double weld_tol) {
         }
         faces.push_back(f);
     }
-    r.unique_vertices = ids.size();
+    r.unique_vertices = merged.empty() ? ids.size() : merged_count;
 
     // Count how many kept faces use each undirected edge.
     std::map<std::pair<std::size_t, std::size_t>, std::vector<EdgeUse>> edges;
@@ -391,8 +450,16 @@ std::string format_json(const Report& r, const std::string& name, const std::str
     return format_json(r, name, format, nullptr, nullptr);
 }
 
+// "  label:" padded with spaces to the value column (25 characters).
+static std::string label(const std::string& text) {
+    std::string s = "  " + text + ":";
+    if (s.size() < 25) s.resize(25, ' ');
+    else s += ' ';
+    return s;
+}
+
 std::string format_text(const Report& r, const std::string& name, const std::string& format, const Props* props,
-                        const Printability* print) {
+                        const Printability* print, const Quality* quality) {
     std::ostringstream o;
     Vec3 size = sub(r.bbox_max, r.bbox_min);
     auto yn = [](bool b) { return b ? "yes" : "no"; };
@@ -433,13 +500,30 @@ std::string format_text(const Report& r, const std::string& name, const std::str
         else o << print->self_intersections;
         o << "\n";
     }
+    if (print && print->has_size_table) {
+        for (const SizeRow& row : size_table(r, print->build)) {
+            o << label("Size if " + row.unit) << vec(row.size_mm, " x ") << " mm";
+            if (print->has_build) o << ": " << (row.fits ? "fits" : "too big");
+            o << "\n";
+        }
+    }
+    if (quality) {
+        if (quality->measured == 0) {
+            o << "  Triangle quality:      n/a (no valid triangles)\n";
+        } else {
+            o << "  Edge length min/max:   " << num(quality->min_edge) << " / " << num(quality->max_edge) << "\n"
+              << "  Min angle:             " << num(quality->min_angle_deg) << " deg\n"
+              << "  Sliver triangles:      " << quality->slivers << " (min angle below " << num(quality->sliver_deg)
+              << " deg)\n";
+        }
+    }
     std::vector<std::string> d = all_defects(r, print);
     o << "  Result:                " << (d.empty() ? std::string("PASS") : "FAIL (" + join(d, ", ") + ")") << "\n";
     return o.str();
 }
 
 std::string format_json(const Report& r, const std::string& name, const std::string& format, const Props* props,
-                        const Printability* print) {
+                        const Printability* print, const Quality* quality) {
     std::ostringstream o;
     std::vector<std::string> d = all_defects(r, print);
     for (std::string& s : d) s = "\"" + json_escape(s) + "\"";
@@ -486,9 +570,68 @@ std::string format_json(const Report& r, const std::string& name, const std::str
         else o << print->self_intersections;
         o << ", ";
     }
+    if (print && print->has_size_table) {
+        std::vector<std::string> rows;
+        for (const SizeRow& row : size_table(r, print->build)) {
+            std::string s = "{\"unit\": \"" + json_escape(row.unit) + "\", \"factor\": " + jnum(row.factor) +
+                            ", \"size_mm\": " + jv(row.size_mm);
+            if (print->has_build) s += std::string(", \"fits\": ") + tf(row.fits);
+            rows.push_back(s + "}");
+        }
+        o << "\"size_table\": [" << join(rows, ", ") << "], ";
+    }
+    if (quality) {
+        o << "\"quality\": ";
+        if (quality->measured == 0) {
+            o << "null";  // no triangle to measure
+        } else {
+            o << "{\"triangles\": " << quality->measured << ", "
+              << "\"min_edge\": " << jnum(quality->min_edge) << ", "
+              << "\"max_edge\": " << jnum(quality->max_edge) << ", "
+              << "\"min_angle_deg\": " << jnum(quality->min_angle_deg) << ", "
+              << "\"sliver_deg\": " << jnum(quality->sliver_deg) << ", "
+              << "\"slivers\": " << quality->slivers << "}";
+        }
+        o << ", ";
+    }
     o << "\"pass\": " << tf(d.empty()) << ", "
       << "\"defects\": [" << join(d, ", ") << "]}";
     return o.str();
+}
+
+std::string format_table(const std::vector<TableRow>& rows) {
+    // Build all cells first, so each column can take the width of its longest cell.
+    std::vector<std::vector<std::string>> cells;
+    cells.push_back({"name", "format", "triangles", "shells", "watertight", "defects"});
+    std::size_t pass = 0, fail = 0, unreadable = 0;
+    for (const TableRow& row : rows) {
+        if (!row.read_ok) {
+            ++unreadable;
+            cells.push_back({row.name, "-", "-", "-", "-", "error: " + row.error});
+            continue;
+        }
+        const Report& r = row.report;
+        std::vector<std::string> d = r.defects();
+        if (d.empty()) ++pass;
+        else ++fail;
+        cells.push_back({row.name, row.format, std::to_string(r.triangles), std::to_string(r.shells),
+                         r.watertight ? "yes" : "no", d.empty() ? std::string("none") : join(d, ", ")});
+    }
+    std::vector<std::size_t> width(6, 0);
+    for (const auto& line : cells)
+        for (std::size_t c = 0; c < line.size(); ++c) width[c] = std::max(width[c], line[c].size());
+    std::string out;
+    for (const auto& line : cells) {
+        for (std::size_t c = 0; c + 1 < line.size(); ++c) {
+            std::string cell = line[c];
+            cell.resize(width[c] + 2, ' ');  // two spaces between columns
+            out += cell;
+        }
+        out += line.back() + "\n";
+    }
+    out += std::to_string(rows.size()) + " files: " + std::to_string(pass) + " pass, " + std::to_string(fail) +
+           " fail, " + std::to_string(unreadable) + " unreadable\n";
+    return out;
 }
 
 // ---------- synthetic meshes ----------

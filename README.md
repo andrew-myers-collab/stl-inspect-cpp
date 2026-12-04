@@ -38,6 +38,10 @@ stl-inspect --svg samples/pyramid.obj pyramid.svg           # orthographic wiref
 stl-inspect --self-intersect samples/overlap_cubes.obj      # count crossing triangle pairs
 stl-inspect --repair samples/cube_hole.stl closed.stl --fill-holes   # repair and close simple holes
 stl-inspect --props --props-clean samples/mixed_defects.stl # properties without bad faces
+stl-inspect --weld 0.01 --weld-near samples/near_split.stl  # also merge close points across grid lines
+stl-inspect --size-table --build-volume 300x300x300 samples/cube.stl  # size if the file is mm, cm, m, in, ft
+stl-inspect --quality samples/pyramid.obj                   # edge lengths, min angle, sliver count
+stl-inspect --table samples/cube.stl samples/cube_hole.stl  # one line per file
 ```
 
 Exit codes: `0` no defects, `1` defects found, `2` usage error or unreadable file.
@@ -71,7 +75,8 @@ File: samples/flipped_face.stl (ascii)
 `--json` writes `{"files": [ {...}, ... ]}` with one object per file. Each object has the same fields
 plus `"pass"` and a `"defects"` list. An unreadable file gives `{"file": ..., "error": ...}`.
 
-Without the new options (`--props`, `--props-clean`, `--overhang`, `--build-volume`, `--self-intersect`) the text and JSON output is
+Without the new options (`--props`, `--props-clean`, `--overhang`, `--build-volume`, `--self-intersect`,
+`--weld-near`, `--size-table`, `--quality`) the text and JSON output is
 byte for byte the same as before. With them, extra lines go in before `Result:` and extra JSON keys go
 in before `"pass"`. A unit test checks this.
 
@@ -162,6 +167,83 @@ adds `self-intersections` to the defects (exit 1). When the mesh has more than `
 line is `Self-intersections: skipped (N triangles cap)`, the JSON value is `null`, and the check does
 not fail. `samples/overlap_cubes.obj` holds two clean cubes that cross each other: it passes without
 the option and fails with it.
+
+## Weld across grid lines (`--weld TOL --weld-near`)
+
+The normal weld snaps each vertex to a grid of size `TOL`. Two points that are closer than `TOL` can
+still fall on either side of a grid line and stay apart. With `--weld-near`:
+
+1. Snap the vertices to the grid as before. Each grid cell is one candidate vertex, at the first point
+   that falls in it.
+2. For each cell, look at the same and the 26 neighbor cells. Join two cells when their points are at
+   most `TOL` apart.
+3. A union-find does the joins, so a chain of close points (0, 0.9 `TOL`, 1.8 `TOL`) becomes one vertex.
+
+All checks then use the merged vertices. `--weld-near` needs `--weld TOL` (else exit 2). It changes only
+the report checks (`--table` included); `--props-clean`, `--self-intersect`, `--quality` and the repair
+commands keep the plain grid. The option adds no output line. Cell keys are 64-bit integers: when a
+coordinate divided by `TOL` is `1e18` or more, the file gets the error
+`coordinates too large for the weld grid (--weld-near)` and the exit code is 2.
+
+`samples/near_split.stl` is the 10 mm cube with one corner copy at x = -0.009. With `--weld 0.01` it has
+9 vertices and 4 open edges (exit 1). With `--weld 0.01 --weld-near` it has 8 vertices and passes (exit 0).
+The CTest tests `cli_weld_near_off_splits`, `cli_weld_near_merges` and `cli_weld_near_vertices` check this.
+
+## Unit size table (`--size-table`)
+
+STL has no unit. `--size-table` prints the bounding box size in mm for each unit the file could use
+(mm, cm, m, in, ft), with the factors of `--units`. With `--build-volume`, each row also says `fits` or
+`too big` (as placed, the same rule as the build volume check). The table does not guess a unit and does
+not change the exit code; only the normal `--build-volume` rule can fail the file. JSON key
+`size_table`: a list of `{"unit", "factor", "size_mm"}` objects, plus `"fits"` with a build volume.
+
+Rows for `stl-inspect --size-table --build-volume 300x300x300 samples/cube.stl` (a 10 x 10 x 10 cube;
+the CTest tests `cli_size_table_fits` and a unit test check these lines):
+
+```text
+  Size if mm:            10 x 10 x 10 mm: fits
+  Size if cm:            100 x 100 x 100 mm: fits
+  Size if m:             10000 x 10000 x 10000 mm: too big
+  Size if in:            254 x 254 x 254 mm: fits
+  Size if ft:            3048 x 3048 x 3048 mm: too big
+```
+
+## Triangle quality (`--quality [--sliver-deg D]`)
+
+For each triangle that is not degenerate (same rule as the checks), the tool computes the three edge
+lengths and the three interior angles (law of cosines, in `double`). It prints the minimum and maximum
+edge length, the minimum angle, and the count of sliver triangles: triangles whose minimum angle is
+below `D` degrees (default 1, range above 0 to 60). This is a report only; the exit code does not
+change. JSON key `quality` with `triangles`, `min_edge`, `max_edge`, `min_angle_deg`, `sliver_deg` and
+`slivers` (`null` when no triangle is left). `--sliver-deg` without `--quality` is a usage error.
+
+Lines for `stl-inspect --quality samples/pyramid.obj` (base 10 x 10, apex 6 high, so the side edges are
+sqrt(86); values computed by hand, CI prints them in the Feature samples step):
+
+```text
+  Edge length min/max:   9.2736185 / 14.1421356
+  Min angle:             45 deg
+  Sliver triangles:      0 (min angle below 1 deg)
+```
+
+## Table output (`--table FILE...`)
+
+One line per file with the columns `name format triangles shells watertight defects`, aligned with
+spaces, then a summary line. A file that cannot be read stays in the list with `-` in each column and
+`error: ...` as its defects. Exit code: 2 when any file cannot be read, else 1 when any file has a
+defect, else 0. `--table` takes only `--weld` and `--weld-near`; other check options give exit 2.
+
+Output of `stl-inspect --table samples/cube.stl samples/cube_hole.stl samples/flipped_face.stl missing.stl`
+(the unit test `test_table` checks this exact text):
+
+```text
+name                      format  triangles  shells  watertight  defects
+samples/cube.stl          ascii   12         1       yes         none
+samples/cube_hole.stl     ascii   10         1       no          open edges
+samples/flipped_face.stl  ascii   12         1       yes         orientation conflicts, inverted faces
+missing.stl               -       -          -       -           error: cannot open file
+4 files: 1 pass, 2 fail, 1 unreadable
+```
 
 ## Repair (`--repair IN OUT.stl [--ascii] [--weld TOL] [--fill-holes [MAX]]`)
 
@@ -273,7 +355,7 @@ uses all of these forms. The format is printed as `(obj)`.
 | Check | How it works |
 |---|---|
 | Format detection | Binary if the file size is exactly `84 + 50 * count`; else ASCII if it starts with `solid`. Binary files whose header starts with `solid` are still read as binary. |
-| Vertex weld | Vertices snap to a grid of size `--weld` (default `1e-6`). Snapped vertices with the same grid cell are one vertex. |
+| Vertex weld | Vertices snap to a grid of size `--weld` (default `1e-6`). Snapped vertices with the same grid cell are one vertex. With `--weld-near`, cells in the same 27-cell block whose points are at most `--weld` apart also merge. |
 | Surface area, signed volume | Sum of triangle areas; sum of signed tetrahedron volumes against the origin. Volume is only meaningful for a watertight mesh. |
 | Degenerate triangles | Two corners weld to the same vertex, or the area is below `1e-12` times the longest edge squared. They are left out of the edge checks. |
 | Duplicate triangles | Same three welded vertices in any order. Only the first copy goes into the edge checks. |
@@ -281,6 +363,7 @@ uses all of these forms. The format is printed as `(obj)`.
 | Orientation conflicts | An edge where both faces walk the edge in the same direction, so one of them is flipped. |
 | Inverted faces | Faces are grouped into connected patches and given a flip flag relative to their neighbors. The smaller group in each patch counts as inverted. A watertight, consistent mesh with negative volume is reported as inside out (all faces inverted). |
 | Normal mismatches | The stored facet normal points against the normal from the vertex winding. Zero normals are ignored. |
+| Triangle quality (`--quality`) | Edge lengths and interior angles of the triangles that are not degenerate. Slivers have a minimum angle below `--sliver-deg` (default 1). Report only. |
 | Self-intersections (`--self-intersect`) | Pairs of triangles with no shared vertex where an edge of one crosses the inside of the other. Coplanar touching is not counted. Skipped above the triangle cap. |
 
 ## Synthetic meshes
@@ -293,8 +376,10 @@ uses all of these forms. The format is printed as `(obj)`.
 - `two-cubes`: the cube plus a second cube two sizes away along X and Z, so it floats. 2 shells, passes.
 
 `samples/` holds ASCII copies of the first three plus `mixed_defects.stl` (one degenerate triangle,
-one duplicate, one fin that makes a non-manifold edge and 2 open edges), `pyramid.obj` and
-`overlap_cubes.obj` (two clean cubes that cross each other).
+one duplicate, one fin that makes a non-manifold edge and 2 open edges), `pyramid.obj`,
+`overlap_cubes.obj` (two clean cubes that cross each other), `near_split.stl` (a cube with one corner
+copy 0.009 off, for `--weld-near`) and `huge_coords.stl` (one triangle with 1e16 coordinates, for the
+weld grid overflow check).
 
 ## Design notes
 
@@ -305,14 +390,15 @@ one duplicate, one fin that makes a non-manifold edge and 2 open edges), `pyrami
 - Topology uses `std::map` keyed on welded vertex ids. This is O(n log n) and simple; a hash map would be
   faster on very large meshes.
 - Tests are a plain executable (`tests/test_stl.cpp`) with a small `CHECK` macro, registered with CTest.
-  CTest also runs the CLI to check its exit codes and output. The CI run has 25 CTest tests (1 unit
+  CTest also runs the CLI to check its exit codes and output. Tests that need one exact exit code
+  (for example 1 and not 2) run the CLI through `tests/expect_exit.cmake`. The CI run has 25 CTest tests (1 unit
   executable and 24 CLI tests), and all 25 pass on Linux GCC and Windows MSVC.
 
 ## Limits
 
 - The code is compiled and tested only in GitHub Actions (`.github/workflows/ci.yml`, Linux GCC and
   Windows MSVC). Other compilers and platforms are not tested.
-- No unit detection (`--units` is a stated conversion).
+- No automatic unit detection. `--size-table` shows the size for each unit; the user picks one.
 - The self-intersection check is O(n^2) and is skipped above its triangle cap. It does not count
   coplanar overlap.
 - Hole filling uses a centroid fan: it suits flat or nearly flat convex holes, and it skips loops that
@@ -320,8 +406,11 @@ one duplicate, one fin that makes a non-manifold edge and 2 open edges), `pyrami
 - Overhang ignores support from other parts of the mesh: a downward face directly above another
   surface still counts.
 - OBJ: no materials, groups or curves.
-- The weld grid can split two points that are closer than the tolerance but fall on either side of a
-  grid line. Coordinates divided by the tolerance must fit in a 64-bit integer.
+- `--weld-near` compares the first point of each grid cell, so a point that is close to a later point in
+  the same cell but not to the first one can stay apart. Without `--weld-near`, the grid can split two
+  close points on either side of a grid line. Coordinates divided by the tolerance must fit in a 64-bit
+  integer (`--weld-near` checks this; the plain grid does not).
+- Triangle quality counts duplicate triangles once per copy; it leaves out only degenerate ones.
 - The inverted-face count is a majority vote per patch. On a mesh where half the faces are flipped,
   the choice of which half is "inverted" is arbitrary.
 - The whole file is read into memory.

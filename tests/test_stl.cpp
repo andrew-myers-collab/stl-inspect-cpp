@@ -778,6 +778,176 @@ static void test_obj_forward_and_continuation() {
     CHECK(r.pass() && approx(r.signed_volume, 200.0));
 }
 
+// ---------- round 2: weld near, size table, triangle quality, table output ----------
+
+static void test_weld_near() {
+    // One corner moves to x = -0.009: 0.9 T from the cube corner, but in the next grid cell (T = 0.01).
+    Mesh m = stli::make_cube(10.0);
+    m.tris[0].v[0] = {-0.009, 0.0, 0.0};
+    Report off = stli::analyze(m, 0.01);
+    CHECK(off.unique_vertices == 9 && off.open_edges > 0 && !off.watertight);
+    Report on = stli::analyze(m, 0.01, true);
+    CHECK(on.unique_vertices == 8 && on.open_edges == 0 && on.watertight && on.pass());
+    CHECK(stli::analyze(m, 0.01, false).unique_vertices == 9);  // false is the default
+
+    // The sample file has the same corner.
+    Mesh s = read_or_empty("near_split.stl");
+    CHECK(s.tris.size() == 12 && !stli::analyze(s, 0.01).pass() && stli::analyze(s, 0.01, true).pass());
+
+    // A clean cube is the same with and without the merge, also in the text and JSON output.
+    Mesh cube = stli::make_cube(10.0);
+    Report a = stli::analyze(cube, 1e-6);
+    Report b = stli::analyze(cube, 1e-6, true);
+    CHECK(b.unique_vertices == 8 && b.edges == 18 && b.pass());
+    CHECK(stli::format_text(a, "c.stl", "memory") == stli::format_text(b, "c.stl", "memory"));
+    CHECK(stli::format_json(a, "c.stl", "memory") == stli::format_json(b, "c.stl", "memory"));
+    CHECK(stli::format_text(stli::analyze(cube), "c.stl", "memory") == stli::format_text(a, "c.stl", "memory"));
+
+    // A chain: 0, 0.9 T and 1.8 T are in three cells. The ends are 1.8 T apart but join through the middle.
+    Mesh chain;
+    chain.tris.push_back(stli::make_triangle({0.0, 0.0, 0.0}, {5, 0, 0}, {0, 5, 0}));
+    chain.tris.push_back(stli::make_triangle({0.009, 0.0, 0.0}, {5, 0, 3}, {0, 5, 3}));
+    chain.tris.push_back(stli::make_triangle({0.018, 0.0, 0.0}, {5, 0, 6}, {0, 5, 6}));
+    CHECK(stli::analyze(chain, 0.01).unique_vertices == 9);
+    CHECK(stli::analyze(chain, 0.01, true).unique_vertices == 7);
+
+    // Points more than T apart in neighbor cells stay apart.
+    Mesh apart = stli::make_cube(10.0);
+    apart.tris[0].v[0] = {-0.011, 0.0, 0.0};
+    CHECK(stli::analyze(apart, 0.01, true).unique_vertices == 9);
+
+    // Overflow check: a coordinate of 1e18 grid cells or more fails the check (the CLI then exits 2).
+    CHECK(stli::weld_grid_ok(cube, 1e-6));
+    CHECK(stli::weld_grid_ok(Mesh{}, 1e-6));
+    Mesh huge = read_or_empty("huge_coords.stl");
+    CHECK(huge.tris.size() == 1);
+    CHECK(!stli::weld_grid_ok(huge, 0.001));
+    CHECK(stli::weld_grid_ok(huge, 1.0));
+    CHECK(stli::analyze(huge, 1.0, true).unique_vertices == 3);
+}
+
+static void test_size_table() {
+    Report r = stli::analyze(stli::make_cube(10.0));
+    std::vector<stli::SizeRow> rows = stli::size_table(r, {300.0, 300.0, 300.0});
+    CHECK(rows.size() == 5);
+    const char* units[5] = {"mm", "cm", "m", "in", "ft"};
+    const double sizes[5] = {10.0, 100.0, 10000.0, 254.0, 3048.0};
+    const bool fits[5] = {true, true, false, true, false};
+    for (int i = 0; i < 5 && i < static_cast<int>(rows.size()); ++i) {
+        const stli::SizeRow& row = rows[static_cast<std::size_t>(i)];
+        double f = 0.0;
+        CHECK(row.unit == units[i]);
+        CHECK(stli::unit_factor(units[i], "mm", f) && row.factor == f);
+        CHECK(approx(row.size_mm[0], sizes[i]) && approx(row.size_mm[1], sizes[i]) && approx(row.size_mm[2], sizes[i]));
+        CHECK(row.fits == fits[i]);
+    }
+
+    // Output: rows only with the flag; fits marks only with a build volume; the exit rule does not change.
+    stli::Printability p;
+    p.has_size_table = true;
+    std::string t = stli::format_text(r, "c.stl", "memory", nullptr, &p);
+    CHECK(t.find("  Size if mm:            10 x 10 x 10 mm\n") != std::string::npos);
+    CHECK(t.find("  Size if ft:            3048 x 3048 x 3048 mm\n") != std::string::npos);
+    CHECK(t.find("fits") == std::string::npos);
+    CHECK(!stli::extra_defect(&p));
+    std::string j = stli::format_json(r, "c.stl", "memory", nullptr, &p);
+    CHECK(j.find("{\"unit\": \"in\", \"factor\": 25.4, \"size_mm\": [254, 254, 254]}") != std::string::npos);
+    CHECK(j.find("\"fits\"") == std::string::npos);
+
+    stli::build_fit(r, {300.0, 300.0, 300.0}, p);
+    t = stli::format_text(r, "c.stl", "memory", nullptr, &p);
+    CHECK(t.find("  Size if in:            254 x 254 x 254 mm: fits\n") != std::string::npos);
+    CHECK(t.find("  Size if m:             10000 x 10000 x 10000 mm: too big\n") != std::string::npos);
+    CHECK(t.find("Result:                PASS") != std::string::npos);
+    CHECK(!stli::extra_defect(&p));
+    j = stli::format_json(r, "c.stl", "memory", nullptr, &p);
+    CHECK(j.find("\"size_mm\": [10000, 10000, 10000], \"fits\": false}") != std::string::npos);
+
+    // Without the flag there is no row and no key.
+    stli::Printability none;
+    CHECK(stli::format_text(r, "c.stl", "memory", nullptr, &none).find("Size if") == std::string::npos);
+    CHECK(stli::format_json(r, "c.stl", "memory", nullptr, &none).find("size_table") == std::string::npos);
+}
+
+static void test_quality() {
+    stli::Quality q = stli::triangle_quality(stli::make_cube(10.0), 1e-6, 1.0);
+    CHECK(q.measured == 12);
+    CHECK(approx(q.min_angle_deg, 45.0));
+    CHECK(approx(q.min_edge, 10.0) && approx(q.max_edge, 10.0 * std::sqrt(2.0)));
+    CHECK(q.slivers == 0 && approx(q.sliver_deg, 1.0));
+
+    Mesh eq;
+    eq.tris.push_back(stli::make_triangle({0, 0, 0}, {2, 0, 0}, {1, std::sqrt(3.0), 0}));
+    q = stli::triangle_quality(eq, 1e-6, 1.0);
+    CHECK(q.measured == 1 && approx(q.min_angle_deg, 60.0) && approx(q.min_edge, 2.0));
+
+    // A sliver: the angle at the first corner is atan(0.01 / 5), about 0.11 deg.
+    Mesh sl = stli::make_cube(10.0);
+    sl.tris.push_back(stli::make_triangle({0, 0, 20}, {10, 0, 20}, {5, 0.01, 20}));
+    q = stli::triangle_quality(sl, 1e-6, 1.0);
+    CHECK(q.measured == 13 && q.slivers == 1);
+    CHECK(approx(q.min_angle_deg, std::atan(0.01 / 5.0) * 180.0 / std::acos(-1.0)));
+    CHECK(stli::triangle_quality(sl, 1e-6, 0.1).slivers == 0);
+    CHECK(stli::triangle_quality(sl, 1e-6, 50.0).slivers == 13);
+
+    // Degenerate triangles are left out: collinear and repeated corners.
+    Mesh dg = stli::make_cube(10.0);
+    dg.tris.push_back(stli::make_triangle({0, 0, 0}, {5, 0, 0}, {10, 0, 0}));
+    dg.tris.push_back(stli::make_triangle({1, 1, 1}, {1, 1, 1}, {2, 2, 2}));
+    q = stli::triangle_quality(dg, 1e-6, 1.0);
+    CHECK(q.measured == 12 && q.slivers == 0 && approx(q.min_angle_deg, 45.0) && approx(q.min_edge, 10.0));
+    CHECK(stli::triangle_quality(Mesh{}, 1e-6, 1.0).measured == 0);
+
+    // Output: the text lines and the JSON key; the result does not change.
+    Mesh cube = stli::make_cube(10.0);
+    Report r = stli::analyze(cube);
+    q = stli::triangle_quality(cube, 1e-6, 1.0);
+    std::string t = stli::format_text(r, "c.stl", "memory", nullptr, nullptr, &q);
+    CHECK(t.find("  Edge length min/max:   10 / 14.1421356\n") != std::string::npos);
+    CHECK(t.find("  Min angle:             45 deg\n") != std::string::npos);
+    CHECK(t.find("  Sliver triangles:      0 (min angle below 1 deg)\n") != std::string::npos);
+    CHECK(t.find("Result:                PASS") != std::string::npos);
+    std::string j = stli::format_json(r, "c.stl", "memory", nullptr, nullptr, &q);
+    CHECK(j.find("\"quality\": {\"triangles\": 12, \"min_edge\": 10, \"max_edge\": 14.1421356, "
+                 "\"min_angle_deg\": 45, \"sliver_deg\": 1, \"slivers\": 0}, ") != std::string::npos);
+    stli::Quality empty;
+    CHECK(stli::format_json(r, "c.stl", "memory", nullptr, nullptr, &empty).find("\"quality\": null, ") !=
+          std::string::npos);
+    CHECK(stli::format_text(r, "c.stl", "memory", nullptr, nullptr, &empty).find("n/a (no valid triangles)") !=
+          std::string::npos);
+    CHECK(stli::format_json(r, "c.stl", "memory", nullptr, nullptr).find("quality") == std::string::npos);
+}
+
+static void test_table() {
+    std::vector<stli::TableRow> rows;
+    const char* names[3] = {"cube.stl", "cube_hole.stl", "flipped_face.stl"};
+    for (const char* n : names) {
+        stli::TableRow row;
+        row.name = std::string("samples/") + n;
+        Mesh m;
+        row.read_ok = stli::read_mesh(std::string(SAMPLES_DIR) + "/" + n, m, row.error);
+        row.format = m.format;
+        row.report = stli::analyze(m);
+        rows.push_back(row);
+    }
+    stli::TableRow missing;
+    missing.name = "missing.stl";
+    missing.error = "cannot open file";
+    rows.push_back(missing);
+
+    std::string t = stli::format_table(rows);
+    CHECK(t ==
+          "name                      format  triangles  shells  watertight  defects\n"
+          "samples/cube.stl          ascii   12         1       yes         none\n"
+          "samples/cube_hole.stl     ascii   10         1       no          open edges\n"
+          "samples/flipped_face.stl  ascii   12         1       yes         orientation conflicts, inverted faces\n"
+          "missing.stl               -       -          -       -           error: cannot open file\n"
+          "4 files: 1 pass, 2 fail, 1 unreadable\n");
+
+    CHECK(stli::format_table({}) == "name  format  triangles  shells  watertight  defects\n"
+                                    "0 files: 0 pass, 0 fail, 0 unreadable\n");
+}
+
 int main() {
     test_cube();
     test_cube_with_hole();
@@ -817,6 +987,10 @@ int main() {
     test_fill_holes();
     test_props_clean();
     test_obj_forward_and_continuation();
+    test_weld_near();
+    test_size_table();
+    test_quality();
+    test_table();
     std::cout << g_pass << " checks passed, " << g_fail << " failed\n";
     return g_fail == 0 ? 0 : 1;
 }
