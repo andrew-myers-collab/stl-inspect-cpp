@@ -48,6 +48,10 @@ jobs:
           $X --self-intersect samples/overlap_cubes.obj || [ $? -eq 1 ]
           $X --repair samples/cube_hole.stl demo-out/hole_filled.stl --fill-holes
           $X --props --props-clean samples/mixed_defects.stl || [ $? -eq 1 ]
+          $X --weld 0.01 --weld-near samples/near_split.stl
+          $X --size-table --build-volume 300x300x300 samples/cube.stl
+          $X --quality samples/pyramid.obj
+          $X --table samples/cube.stl samples/cube_hole.stl samples/flipped_face.stl samples/pyramid.obj || [ $? -eq 1 ]
 
       # README image: the wireframe of one synthetic mesh, from the Linux job only.
       - name: Wireframe sample

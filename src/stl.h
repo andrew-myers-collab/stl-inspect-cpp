@@ -58,7 +58,12 @@ struct Report {
 };
 
 // weld_tol: vertices closer than this (per axis grid) count as the same vertex.
-Report analyze(const Mesh& mesh, double weld_tol = 1e-6);
+// weld_near: after the grid snap, also merge vertices in the same or a neighbor cell (27 cells) that are at
+// most weld_tol apart. A union-find joins them, so a chain of close points becomes one vertex. The merge
+// is skipped when weld_grid_ok() is false. With weld_near false the result is the same as before.
+Report analyze(const Mesh& mesh, double weld_tol = 1e-6, bool weld_near = false);
+// True when every coordinate divided by weld_tol is below 1e18, so a cell key and its neighbors fit in 64 bits.
+bool weld_grid_ok(const Mesh& mesh, double weld_tol);
 
 std::string format_text(const Report& r, const std::string& name, const std::string& format);
 std::string format_json(const Report& r, const std::string& name, const std::string& format);
@@ -111,6 +116,7 @@ struct Printability {
     bool self_intersect_skipped = false;  // the mesh has more triangles than the cap
     std::size_t self_intersect_cap = 0;
     std::size_t self_intersections = 0;
+    bool has_size_table = false;  // print size_table() rows; marks use build when has_build is set
 };
 void overhang(const Mesh& mesh, double max_angle_deg, Printability& p);
 void build_fit(const Report& r, const Vec3& build, Printability& p);
@@ -122,11 +128,44 @@ void build_fit(const Report& r, const Vec3& build, Printability& p);
 std::size_t count_self_intersections(const Mesh& mesh, double weld_tol, std::size_t max_tris, bool& skipped);
 void self_intersect(const Mesh& mesh, double weld_tol, std::size_t max_tris, Printability& p);
 
+// Unit size table: the bounding box size in mm if the file unit is mm, cm, m, in or ft (in that order).
+// fits compares the size with build as placed, with the same rule as build_fit().
+struct SizeRow {
+    std::string unit;     // the unit the file is assumed to use
+    double factor = 1.0;  // unit_factor(unit, "mm")
+    Vec3 size_mm{};
+    bool fits = false;
+};
+std::vector<SizeRow> size_table(const Report& r, const Vec3& build);
+
+// Triangle quality over the triangles that are not degenerate (same rule as analyze()).
+// Angles come from the law of cosines. A sliver has a minimum angle below sliver_deg.
+struct Quality {
+    double sliver_deg = 1.0;
+    std::size_t measured = 0;  // triangles that are not degenerate
+    double min_edge = 0.0;
+    double max_edge = 0.0;
+    double min_angle_deg = 0.0;
+    std::size_t slivers = 0;
+};
+Quality triangle_quality(const Mesh& mesh, double weld_tol, double sliver_deg);
+
 // Report output with optional extra blocks. Null pointers give the same text as format_text/format_json.
 std::string format_text(const Report& r, const std::string& name, const std::string& format, const Props* props,
-                        const Printability* print);
+                        const Printability* print, const Quality* quality = nullptr);
 std::string format_json(const Report& r, const std::string& name, const std::string& format, const Props* props,
-                        const Printability* print);
+                        const Printability* print, const Quality* quality = nullptr);
+
+// One line per file for --table. A row with read_ok false shows its error in the last column.
+struct TableRow {
+    std::string name;
+    bool read_ok = false;
+    std::string format;
+    Report report;
+    std::string error;
+};
+// Header line, one aligned line per row, then a summary line "N files: P pass, F fail, U unreadable".
+std::string format_table(const std::vector<TableRow>& rows);
 // True when the mesh does not fit the build volume, or has self-intersections (when checked).
 bool extra_defect(const Printability* print);
 
