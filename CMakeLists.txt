@@ -146,16 +146,16 @@ set_tests_properties(cli_size_table_fits PROPERTIES
 add_exit_test(cli_size_table_fits_exit 0 --size-table --build-volume 300x300x300 ${SMP}/cube.stl)
 add_test(NAME cli_size_table_json COMMAND stl-inspect --json --size-table ${SMP}/cube.stl)
 set_tests_properties(cli_size_table_json PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"size_table\": \[{\"unit\": \"mm\", \"factor\": 1, \"size_mm\": \[10, 10, 10\]}, ")
+  PASS_REGULAR_EXPRESSION "\"size_table\": ..\"unit\": \"mm\", \"factor\": 1, \"size_mm\": .10, 10, 10.., ")
 add_exit_test(cli_size_table_no_mesh 2 --size-table)
 
 # Round 2: triangle quality.
 add_test(NAME cli_quality COMMAND stl-inspect --quality ${SMP}/cube.stl)
 set_tests_properties(cli_quality PROPERTIES PASS_REGULAR_EXPRESSION "Min angle: +45 deg[\r\n]")
 add_test(NAME cli_quality_json COMMAND stl-inspect --json --quality ${SMP}/cube.stl)
-set_tests_properties(cli_quality_json PROPERTIES PASS_REGULAR_EXPRESSION "\"quality\": {\"triangles\": 12, ")
+set_tests_properties(cli_quality_json PROPERTIES PASS_REGULAR_EXPRESSION "\"quality\": .\"triangles\": 12, ")
 add_test(NAME cli_sliver_deg COMMAND stl-inspect --quality --sliver-deg 50 ${SMP}/cube.stl)
-set_tests_properties(cli_sliver_deg PROPERTIES PASS_REGULAR_EXPRESSION "Sliver triangles: +12 \(min angle below 50 deg\)")
+set_tests_properties(cli_sliver_deg PROPERTIES PASS_REGULAR_EXPRESSION "Sliver triangles: +12 \\(min angle below 50 deg\\)")
 add_exit_test(cli_sliver_deg_exit 0 --quality --sliver-deg 50 ${SMP}/cube.stl)
 add_exit_test(cli_sliver_deg_needs_quality 2 --sliver-deg 5 ${SMP}/cube.stl)
 
