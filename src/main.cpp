@@ -13,8 +13,10 @@ namespace {
 const char* kUsage =
     "usage:\n"
     "  stl-inspect [--json] [--weld TOL] [--props [--props-clean]] [--overhang DEG] [--build-volume XxYxZ]\n"
-    "              [--self-intersect [N]] FILE...\n"
+    "              [--self-intersect [N]] [--weld-near] [--size-table] [--quality [--sliver-deg D]] FILE...\n"
     "                                                 check mesh files\n"
+    "  stl-inspect --table [--weld TOL [--weld-near]] FILE...\n"
+    "                                                 one summary line per file\n"
     "  stl-inspect --repair IN OUT.stl [--ascii] [--weld TOL] [--fill-holes [MAX]]\n"
     "                                                 remove bad faces, fix winding, write a new file\n"
     "  stl-inspect --convert IN OUT.stl [--ascii] [--scale F | --units FROM:TO]\n"
@@ -208,6 +210,36 @@ int run_svg(const Opts& o) {
     return 0;
 }
 
+const char* kGridError = "coordinates too large for the weld grid (--weld-near)";
+
+// One line per file. Exit 2 when a file cannot be read, else 1 when a file has defects, else 0.
+int run_table(const std::vector<std::string>& files, double tol, bool weld_near) {
+    std::vector<stli::TableRow> rows;
+    bool read_error = false;
+    bool defects = false;
+    for (const std::string& f : files) {
+        stli::TableRow row;
+        row.name = f;
+        stli::Mesh mesh;
+        row.read_ok = stli::read_mesh(f, mesh, row.error);
+        if (row.read_ok && weld_near && !stli::weld_grid_ok(mesh, tol)) {
+            row.read_ok = false;
+            row.error = kGridError;
+        }
+        if (row.read_ok) {
+            row.format = mesh.format;
+            row.report = stli::analyze(mesh, tol, weld_near);
+            if (!row.report.pass()) defects = true;
+        } else {
+            read_error = true;
+        }
+        rows.push_back(row);
+    }
+    std::cout << stli::format_table(rows);
+    if (read_error) return 2;
+    return defects ? 1 : 0;
+}
+
 // Generate each synthetic mesh, read it back from disk, and check that the verdict is the expected one.
 int run_demo(const std::string& dir) {
     std::error_code ec;
@@ -294,11 +326,31 @@ int main(int argc, char** argv) {
     std::size_t self_cap = 5000;
     bool props_clean = false;
     double tol = 1e-6;
+    bool weld_set = false;
+    bool weld_near = false;
+    bool want_size_table = false;
+    bool want_quality = false;
+    bool sliver_set = false;
+    double sliver_deg = 1.0;
+    bool table = false;
     std::vector<std::string> files;
     for (std::size_t i = 0; i < args.size(); ++i) {
         bool has_value = i + 1 < args.size();
         if (args[i] == "--json") {
             json = true;
+        } else if (args[i] == "--weld-near") {
+            weld_near = true;
+        } else if (args[i] == "--size-table") {
+            want_size_table = true;
+        } else if (args[i] == "--quality") {
+            want_quality = true;
+        } else if (args[i] == "--sliver-deg") {
+            if (!has_value || !to_double(args[i + 1], sliver_deg) || !(sliver_deg > 0.0 && sliver_deg <= 60.0))
+                return usage_error("--sliver-deg needs an angle above 0 and up to 60");
+            sliver_set = true;
+            ++i;
+        } else if (args[i] == "--table") {
+            table = true;
         } else if (args[i] == "--props") {
             props = true;
         } else if (args[i] == "--props-clean") {
@@ -313,6 +365,7 @@ int main(int argc, char** argv) {
         } else if (args[i] == "--weld") {
             if (!has_value || !to_double(args[i + 1], tol) || !(tol > 0.0))
                 return usage_error("--weld needs a positive number");
+            weld_set = true;
             ++i;
         } else if (args[i] == "--overhang") {
             if (!has_value || !to_double(args[i + 1], overhang_deg) || !(overhang_deg >= 0.0 && overhang_deg <= 90.0))
@@ -331,7 +384,12 @@ int main(int argc, char** argv) {
         }
     }
     if (props_clean && !props) return usage_error("--props-clean needs --props");
+    if (weld_near && !weld_set) return usage_error("--weld-near needs --weld TOL");
+    if (sliver_set && !want_quality) return usage_error("--sliver-deg needs --quality");
+    if (table && (json || props || want_overhang || want_build || want_self || want_size_table || want_quality))
+        return usage_error("--table takes only --weld and --weld-near");
     if (files.empty()) return usage_error("no input files");
+    if (table) return run_table(files, tol, weld_near);
 
     bool read_error = false;
     bool defects = false;
@@ -341,7 +399,12 @@ int main(int argc, char** argv) {
         stli::Mesh mesh;
         std::string err;
         std::string sep = (i + 1 < files.size()) ? ",\n" : "\n";
-        if (!stli::read_mesh(f, mesh, err)) {
+        bool ok = stli::read_mesh(f, mesh, err);
+        if (ok && weld_near && !stli::weld_grid_ok(mesh, tol)) {
+            ok = false;
+            err = kGridError;
+        }
+        if (!ok) {
             read_error = true;
             if (json)
                 std::cout << "  {\"file\": \"" << stli::json_escape(f) << "\", \"error\": \"" << stli::json_escape(err)
@@ -351,7 +414,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (props_clean) mesh = stli::drop_bad_faces(mesh, tol);  // report and properties use the clean mesh
-        stli::Report r = stli::analyze(mesh, tol);
+        stli::Report r = stli::analyze(mesh, tol, weld_near);
         stli::Props pr;
         if (props) {
             pr = stli::properties(mesh, r);
@@ -361,13 +424,17 @@ int main(int argc, char** argv) {
         if (want_overhang) stli::overhang(mesh, overhang_deg, pt);
         if (want_build) stli::build_fit(r, build, pt);
         if (want_self) stli::self_intersect(mesh, tol, self_cap, pt);
+        pt.has_size_table = want_size_table;
+        stli::Quality q;
+        if (want_quality) q = stli::triangle_quality(mesh, tol, sliver_deg);
         const stli::Props* pp = props ? &pr : nullptr;
-        const stli::Printability* ptp = (want_overhang || want_build || want_self) ? &pt : nullptr;
+        const stli::Printability* ptp = (want_overhang || want_build || want_self || want_size_table) ? &pt : nullptr;
+        const stli::Quality* qp = want_quality ? &q : nullptr;
         if (!r.pass() || stli::extra_defect(ptp)) defects = true;
         if (json)
-            std::cout << "  " << stli::format_json(r, f, mesh.format, pp, ptp) << sep;
+            std::cout << "  " << stli::format_json(r, f, mesh.format, pp, ptp, qp) << sep;
         else
-            std::cout << stli::format_text(r, f, mesh.format, pp, ptp) << (i + 1 < files.size() ? "\n" : "");
+            std::cout << stli::format_text(r, f, mesh.format, pp, ptp, qp) << (i + 1 < files.size() ? "\n" : "");
     }
     if (json) std::cout << "]}\n";
     if (read_error) return 2;

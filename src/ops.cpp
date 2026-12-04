@@ -597,6 +597,61 @@ bool unit_factor(const std::string& from, const std::string& to, double& factor)
     return true;
 }
 
+std::vector<SizeRow> size_table(const Report& r, const Vec3& build) {
+    const char* units[5] = {"mm", "cm", "m", "in", "ft"};
+    Vec3 size = sub(r.bbox_max, r.bbox_min);
+    std::vector<SizeRow> rows;
+    for (const char* u : units) {
+        SizeRow row;
+        row.unit = u;
+        unit_factor(u, "mm", row.factor);
+        for (int k = 0; k < 3; ++k) row.size_mm[k] = size[k] * row.factor;
+        row.fits = row.size_mm[0] <= build[0] && row.size_mm[1] <= build[1] && row.size_mm[2] <= build[2];
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+// ---------- triangle quality ----------
+
+Quality triangle_quality(const Mesh& mesh, double weld_tol, double sliver_deg) {
+    Quality q;
+    q.sliver_deg = sliver_deg;
+    const double deg = 180.0 / std::acos(-1.0);
+    Welder weld(weld_tol);
+    for (const Triangle& t : mesh.tris) {
+        std::array<std::size_t, 3> f{weld(t.v[0]), weld(t.v[1]), weld(t.v[2])};
+        if (degenerate(t, f)) continue;
+        // Side k is opposite corner k.
+        double len[3];
+        for (int k = 0; k < 3; ++k) {
+            Vec3 e = sub(t.v[(k + 2) % 3], t.v[(k + 1) % 3]);
+            len[k] = std::sqrt(dot(e, e));
+        }
+        double min_angle = 180.0;
+        for (int k = 0; k < 3; ++k) {
+            const double a = len[k], b = len[(k + 1) % 3], c = len[(k + 2) % 3];
+            double cosv = (b * b + c * c - a * a) / (2.0 * b * c);  // law of cosines
+            cosv = std::max(-1.0, std::min(1.0, cosv));
+            min_angle = std::min(min_angle, std::acos(cosv) * deg);
+        }
+        double lo = std::min(len[0], std::min(len[1], len[2]));
+        double hi = std::max(len[0], std::max(len[1], len[2]));
+        if (q.measured == 0) {
+            q.min_edge = lo;
+            q.max_edge = hi;
+            q.min_angle_deg = min_angle;
+        } else {
+            q.min_edge = std::min(q.min_edge, lo);
+            q.max_edge = std::max(q.max_edge, hi);
+            q.min_angle_deg = std::min(q.min_angle_deg, min_angle);
+        }
+        ++q.measured;
+        if (min_angle < sliver_deg) ++q.slivers;
+    }
+    return q;
+}
+
 void scale_mesh(Mesh& mesh, double factor) {
     // A uniform positive scale keeps the normals.
     for (Triangle& t : mesh.tris)
